@@ -9,7 +9,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 
 use super::subagent::{self, SubagentRun};
 use super::{CollectContext, CollectedSession, SourceAdapter, SourceCollection, SourceFingerprint};
-use crate::parser::codex::{self, CodexEntry};
+use crate::parser::codex::{self, CodexEntry, UsageEvent};
 use crate::{analyzer, config, parser};
 
 /// Exclusion reason for sessions spawned by another Codex session.
@@ -110,9 +110,16 @@ impl SourceAdapter for CodexAdapter {
         let mut subagent_rollouts = Vec::new();
         let mut sessions = Vec::new();
         for (merge_key, mut entries) in merged_entries {
+            let is_subagent =
+                codex::classify_codex_session(&entries) == codex::CodexSessionKind::Subagent;
+            let model_usage = if is_subagent {
+                parser::ModelUsage::default()
+            } else {
+                collect_model_usage(&entries, window)
+            };
             entries = codex::dedupe_entries(entries);
             codex::sort_entries_by_timestamp(&mut entries);
-            if codex::classify_codex_session(&entries) == codex::CodexSessionKind::Subagent {
+            if is_subagent {
                 let own_id = match merge_key {
                     SessionMergeKey::SessionId(id) => Some(id),
                     SessionMergeKey::RootAndFile { .. } => None,
@@ -134,6 +141,7 @@ impl SourceAdapter for CodexAdapter {
                     is_fallback_id,
                     entries: day_entries,
                     history,
+                    model_usage,
                 });
             }
         }
@@ -159,7 +167,7 @@ impl SourceAdapter for CodexAdapter {
 
         let entry_count = sessions.iter().map(|session| session.entries.len()).sum();
         let mut collected = Vec::with_capacity(sessions.len());
-        for session in &sessions {
+        for session in sessions {
             let lines = attachment
                 .runs_by_parent
                 .get(&session.summary.session_id)
@@ -171,12 +179,12 @@ impl SourceAdapter for CodexAdapter {
                 Self::ID,
                 &lines,
             )?;
-            analyzer::context::prepend_reference(&mut task, session.history.clone(), window);
+            analyzer::context::prepend_reference(&mut task, session.history, window);
             collected.push(CollectedSession {
                 task,
                 first_activity: activity_timestamps(&session.entries).min(),
                 last_activity: activity_timestamps(&session.entries).max(),
-                token_usage: None,
+                model_usage: session.model_usage,
             });
         }
 
@@ -214,6 +222,118 @@ struct PendingCodexSession {
     is_fallback_id: bool,
     entries: Vec<CodexEntry>,
     history: Vec<analyzer::evidence::SourceMessage>,
+    model_usage: parser::ModelUsage,
+}
+
+fn collect_model_usage(
+    entries: &[CodexEntry],
+    window: parser::UtcDateWindow,
+) -> parser::ModelUsage {
+    let mut seen_events = HashSet::new();
+    let mut events: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            CodexEntry::Usage {
+                timestamp, event, ..
+            } => Some((*timestamp, event)),
+            _ => None,
+        })
+        .filter(|event| seen_events.insert(*event))
+        .collect();
+    events.sort_by_key(|(timestamp, _)| *timestamp);
+
+    let mut models_by_turn = HashMap::new();
+    let mut turn = None;
+    for (_, event) in &events {
+        match event {
+            UsageEvent::TurnStarted(id) => turn = id.as_deref(),
+            UsageEvent::TurnContext { id, model } => {
+                turn = id.as_deref().or(turn);
+                if let Some(turn) = turn {
+                    models_by_turn.insert(turn, model.as_deref());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let starts_today = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            CodexEntry::SessionMeta { timestamp, .. } => Some(*timestamp),
+            _ => None,
+        })
+        .min()
+        .is_some_and(|start| window.contains(start));
+    let model_for_turn = |id: &str| models_by_turn.get(id).copied().flatten();
+    let mut usage = parser::ModelUsage::default();
+    let mut seen_responses = HashSet::new();
+    let mut pending_responses = Vec::new();
+    let mut turn = None;
+    let mut model = None;
+    let mut previous_total = None;
+    for (timestamp, event) in events {
+        match event {
+            UsageEvent::TurnStarted(id) => {
+                pending_responses.clear();
+                turn = id.as_deref();
+                model = turn.and_then(model_for_turn);
+            }
+            UsageEvent::TurnContext { id, model: name } => {
+                turn = id.as_deref().or(turn);
+                model = name.as_deref();
+            }
+            UsageEvent::Response {
+                id,
+                turn_id,
+                tokens,
+                thread_total,
+            } => {
+                if seen_responses.insert(id.as_str()) {
+                    if turn.is_none() || turn == Some(turn_id.as_str()) {
+                        pending_responses.push((*tokens, *thread_total));
+                    }
+                    if window.contains(timestamp) {
+                        usage.record(model_for_turn(turn_id), *tokens);
+                    }
+                }
+            }
+            UsageEvent::Cumulative { total, last } => {
+                let previous = previous_total.replace(*total);
+                if previous == Some(*total) {
+                    continue;
+                }
+                let delta = match previous {
+                    Some(previous) => token_delta(*total, previous),
+                    None => starts_today.then_some(*total),
+                };
+                // Newer rollouts can emit both records for one response.
+                let duplicate = pending_responses.iter().any(|(tokens, response_total)| {
+                    *response_total == Some(*total)
+                        || *last == Some(*tokens)
+                        || delta == Some(*tokens)
+                });
+                pending_responses.clear();
+                if !duplicate
+                    && window.contains(timestamp)
+                    && let Some(tokens) = last.or(delta)
+                {
+                    usage.record(model, tokens);
+                }
+            }
+        }
+    }
+    usage
+}
+
+fn token_delta(
+    total: parser::TokenCounts,
+    previous: parser::TokenCounts,
+) -> Option<parser::TokenCounts> {
+    Some(parser::TokenCounts::new(
+        total.input.checked_sub(previous.input)?,
+        total.output.checked_sub(previous.output)?,
+    ))
 }
 
 fn fallback_session_id(merge_key: &SessionMergeKey) -> String {
@@ -414,6 +534,7 @@ fn activity_timestamps(entries: &[CodexEntry]) -> impl Iterator<Item = DateTime<
         | CodexEntry::FunctionCall { timestamp, .. } => Some(*timestamp),
         CodexEntry::SessionMeta { .. }
         | CodexEntry::AgentMessage { .. }
+        | CodexEntry::Usage { .. }
         | CodexEntry::Other { .. } => None,
     })
 }
@@ -509,6 +630,99 @@ mod tests {
         assert_eq!(current.location.line, 3);
         assert_eq!(current.text, "Use B instead");
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn test_collect_counts_codex_model_changes_and_ignores_cumulative_repeats() {
+        use serde_json::json;
+
+        let root = unique_temp_dir("rwd_test_codex_model_usage");
+        let directory = root.join("2098/12/31");
+        std::fs::create_dir_all(&directory).unwrap();
+        let window = parser::local_date_to_utc_window(date()).unwrap();
+        let day = window.start_utc;
+        let before = day - chrono::Duration::seconds(1);
+        let after = day + chrono::Duration::seconds(1);
+        let new_turn = day + chrono::Duration::seconds(2);
+        let turn = |timestamp, model| json!({"timestamp": timestamp, "type": "turn_context", "payload": {"model": model}});
+        let count = |timestamp, total_input, total_output, last_input, last_output| {
+            json!({"timestamp": timestamp, "type": "event_msg", "payload": {"type": "token_count",
+            "info": {
+                "total_token_usage": {"input_tokens": total_input, "output_tokens": total_output},
+                "last_token_usage": {"input_tokens": last_input, "output_tokens": last_output}
+            }}})
+        };
+        let record = |id, input, output| {
+            json!({"timestamp": new_turn, "type": "token_usage_record", "payload": {
+                "response_id": id, "turn_id": "new-turn",
+                "usage": {"input_tokens": input, "output_tokens": output}
+            }})
+        };
+        let entries = [
+            json!({"timestamp": before, "type": "session_meta", "payload": {"id": "s1"}}),
+            turn(before, "codex-a"),
+            count(before, 100, 20, 100, 20),
+            json!({"timestamp": day, "type": "event_msg",
+                "payload": {"type": "user_message", "message": "question"}}),
+            count(day, 110, 22, 10, 2),
+            turn(after, "codex-b"),
+            count(after, 110, 22, 10, 2),
+            count(after, 140, 26, 30, 4),
+            json!({"timestamp": new_turn, "type": "event_msg",
+                "payload": {"type": "task_started", "turn_id": "new-turn"}}),
+            count(new_turn, 146, 28, 6, 2),
+            record("response-one", 7, 3),
+            json!({"timestamp": new_turn, "type": "turn_context",
+                "payload": {"model": "codex-c"}}),
+            count(new_turn, 153, 31, 7, 3),
+            record("response-two", 9, 1),
+            count(window.end_utc, 190, 35, 50, 9),
+        ];
+        std::fs::write(
+            directory.join("rollout-usage.jsonl"),
+            entries.map(|entry| entry.to_string()).join("\n"),
+        )
+        .unwrap();
+        let collection = collect(vec![root.clone()]);
+        assert_eq!(
+            collection.sessions[0]
+                .model_usage
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![
+                (Some("codex-a"), parser::TokenCounts::new(10, 2)),
+                (Some("codex-b"), parser::TokenCounts::new(30, 4)),
+                (Some("codex-c"), parser::TokenCounts::new(22, 6)),
+            ]
+        );
+        assert_eq!(collection.fingerprint.entry_count, 10);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn test_collect_counts_first_cumulative_snapshot_for_new_session() {
+        let root = unique_temp_dir("rwd_test_codex_cumulative_only");
+        let directory = root.join("2099/01/01");
+        std::fs::create_dir_all(&directory).unwrap();
+        let day = parser::local_date_to_utc_window(date()).unwrap().start_utc;
+        let log = [
+            serde_json::json!({"timestamp": day, "type": "session_meta", "payload": {"id": "s1"}}),
+            serde_json::json!({"timestamp": day, "type": "event_msg",
+                "payload": {"type": "user_message", "message": "question"}}),
+            serde_json::json!({"timestamp": day, "type": "event_msg", "payload": {"type": "token_count",
+                "info": {"total_token_usage": {"input_tokens": 10, "output_tokens": 2}}}}),
+        ];
+        std::fs::write(
+            directory.join("rollout-usage.jsonl"),
+            log.map(|entry| entry.to_string()).join("\n"),
+        )
+        .unwrap();
+        let collection = collect(vec![root.clone()]);
+        assert_eq!(
+            collection.sessions[0].model_usage.total(),
+            Some(parser::TokenCounts::new(10, 2))
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1057,7 +1271,7 @@ mod tests {
         };
         assert_eq!(to_local(session.first_activity), "00:10");
         assert_eq!(to_local(session.last_activity), "20:44");
-        assert_eq!(session.token_usage, None);
+        assert_eq!(session.model_usage.total(), None);
     }
 
     #[test]

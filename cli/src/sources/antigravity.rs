@@ -210,7 +210,11 @@ fn modified_before(path: &Path, start: DateTime<Utc>) -> bool {
 fn merge_steps(steps: &mut Vec<TranscriptStep>) {
     steps.sort_by_key(|step| (step.step_index.is_none(), step.step_index));
     steps.dedup_by(|later, earlier| {
-        later.step_index.is_some() && later.step_index == earlier.step_index
+        let duplicate = later.step_index.is_some() && later.step_index == earlier.step_index;
+        if duplicate && earlier.step_type == later.step_type {
+            earlier.usage.fill_missing_from(&mut later.usage);
+        }
+        duplicate
     });
 }
 
@@ -480,6 +484,14 @@ impl SourceAdapter for AntigravityAdapter {
             );
             entry_count += day_steps.len();
             let prompt_text = build_prompt(id, &messages);
+            let mut model_usage = parser::ModelUsage::default();
+            for step in &day_steps {
+                if step.step_type == STEP_PLANNER_RESPONSE
+                    && let Some(tokens) = step.usage.tokens()
+                {
+                    model_usage.record(step.usage.model.as_deref(), tokens);
+                }
+            }
             sessions.push(CollectedSession {
                 task: analyzer::SessionTask {
                     project,
@@ -493,7 +505,7 @@ impl SourceAdapter for AntigravityAdapter {
                 },
                 first_activity: day_steps.iter().filter_map(|step| step.created_at).min(),
                 last_activity: day_steps.iter().filter_map(|step| step.created_at).max(),
-                token_usage: None,
+                model_usage,
             });
             if let Some(session) = sessions.last_mut() {
                 let history: Vec<_> = conversation
@@ -709,6 +721,50 @@ mod tests {
     }
 
     #[test]
+    fn test_collect_counts_antigravity_app_tokens_with_unknown_model() {
+        let layout = Layout::new("rwd_test_antigravity_model_usage");
+        let brain = layout.brain("antigravity");
+        let timestamp = local_ts(15, 10, 0);
+        let response = |index, model| {
+            json!({"step_index": index, "type": "PLANNER_RESPONSE", "created_at": timestamp,
+                "content": "answer", "model": model, "input_tokens": 10,
+                "output_tokens": 5, "cache_read_tokens": 80})
+            .to_string()
+        };
+        write_transcript(
+            &brain,
+            "session",
+            &[
+                user_input(0, &timestamp, "question"),
+                response(1, Some("gemini-pro")),
+                response(2, None),
+                planner(3, &timestamp, "", "older format", &[]),
+            ],
+        );
+        let mirror = layout.agy();
+        write_transcript(
+            &mirror,
+            "session",
+            &[json!({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": timestamp,
+                "content": "answer", "model": "gemini-pro", "input_tokens": 10, "output_tokens": 5
+            })
+            .to_string()],
+        );
+        let collection = collect(vec![mirror, brain]);
+        assert_eq!(
+            collection.sessions[0]
+                .model_usage
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![
+                (None, parser::TokenCounts::new(90, 5)),
+                (Some("gemini-pro"), parser::TokenCounts::new(90, 5)),
+            ]
+        );
+    }
+
+    #[test]
     fn test_collect_sample_builds_fixed_prompt_text() {
         let layout = Layout::new("rwd_test_sources_antigravity_fixed_prompt");
         write_transcript(
@@ -769,7 +825,7 @@ mod tests {
                 entry_count: 3,
             }
         );
-        assert_eq!(collection.sessions[0].token_usage, None);
+        assert_eq!(collection.sessions[0].model_usage.total(), None);
     }
 
     #[test]

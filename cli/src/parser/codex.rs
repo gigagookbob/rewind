@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
-use super::roots;
+use super::{TokenCounts, roots};
 
 // === Stage 1: Loose parsing types ===
 
@@ -80,12 +80,80 @@ pub enum CodexEntry {
         name: String,
         text: String,
     },
+    Usage {
+        timestamp: DateTime<Utc>,
+        event: UsageEvent,
+        text: String,
+    },
     /// Unknown or unhandled entry
     Other {
         timestamp: DateTime<Utc>,
         entry_type: String,
         text: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum UsageEvent {
+    TurnStarted(Option<String>),
+    TurnContext {
+        id: Option<String>,
+        model: Option<String>,
+    },
+    Response {
+        id: String,
+        turn_id: String,
+        tokens: TokenCounts,
+        thread_total: Option<TokenCounts>,
+    },
+    Cumulative {
+        total: TokenCounts,
+        last: Option<TokenCounts>,
+    },
+}
+
+impl UsageEvent {
+    pub fn entry_type(&self) -> &'static str {
+        match self {
+            Self::TurnContext { .. } => "turn_context",
+            Self::Response { .. } => "token_usage_record",
+            Self::TurnStarted(_) | Self::Cumulative { .. } => "event_msg",
+        }
+    }
+}
+
+fn token_counts(value: &serde_json::Value) -> Option<TokenCounts> {
+    // Codex reports cached_input_tokens as part of input_tokens.
+    Some(TokenCounts::new(
+        value["input_tokens"].as_u64()?,
+        value["output_tokens"].as_u64()?,
+    ))
+}
+
+fn parse_usage_event(entry_type: &str, payload: &serde_json::Value) -> Option<UsageEvent> {
+    match (entry_type, payload["type"].as_str()) {
+        ("turn_context", _) => Some(UsageEvent::TurnContext {
+            id: optional_non_empty_string(&payload["turn_id"]),
+            model: optional_non_empty_string(&payload["model"]),
+        }),
+        ("event_msg", Some("task_started")) => Some(UsageEvent::TurnStarted(
+            optional_non_empty_string(&payload["turn_id"]),
+        )),
+        ("token_usage_record", _) => Some(UsageEvent::Response {
+            id: optional_non_empty_string(&payload["response_id"])?,
+            turn_id: optional_non_empty_string(&payload["turn_id"])?,
+            tokens: token_counts(&payload["usage"])?,
+            thread_total: token_counts(&payload["thread_token_usage"]),
+        }),
+        ("event_msg", Some("token_count")) => {
+            let info = &payload["info"];
+            Some(UsageEvent::Cumulative {
+                total: token_counts(&info["total_token_usage"])?,
+                last: token_counts(&info["last_token_usage"]),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Classifies Codex sessions from explicit SessionMeta metadata only.
@@ -237,6 +305,13 @@ impl CodexEntry {
         let entry_type = raw.entry_type;
         let payload = &raw.payload;
         let payload_text = extract_payload_text(payload);
+        if let Some(event) = parse_usage_event(&entry_type, payload) {
+            return CodexEntry::Usage {
+                timestamp: ts,
+                event,
+                text: payload_text,
+            };
+        }
 
         match entry_type.as_str() {
             "session_meta" => {
@@ -524,6 +599,7 @@ pub fn entry_timestamp(entry: &CodexEntry) -> Option<DateTime<Utc>> {
         | CodexEntry::AssistantMessage { timestamp, .. }
         | CodexEntry::AgentMessage { timestamp, .. }
         | CodexEntry::FunctionCall { timestamp, .. }
+        | CodexEntry::Usage { timestamp, .. }
         | CodexEntry::Other { timestamp, .. } => Some(*timestamp),
     }
 }
@@ -732,6 +808,16 @@ fn entry_fingerprint(entry: &CodexEntry) -> CodexEntryFingerprint {
             name: name.clone(),
             text: text.clone(),
         },
+        // Usage events keep the same analysis deduplication rules as before.
+        CodexEntry::Usage {
+            timestamp,
+            event,
+            text,
+        } => CodexEntryFingerprint::Other {
+            timestamp_millis: timestamp.timestamp_millis(),
+            entry_type: event.entry_type().to_string(),
+            text: text.clone(),
+        },
         CodexEntry::Other {
             timestamp,
             entry_type,
@@ -811,7 +897,9 @@ pub fn summarize_codex_entries(entries: &[CodexEntry]) -> CodexSessionSummary {
             CodexEntry::UserMessage { .. } => summary.user_count += 1,
             CodexEntry::AssistantMessage { .. } => summary.assistant_count += 1,
             CodexEntry::FunctionCall { .. } => summary.function_call_count += 1,
-            CodexEntry::AgentMessage { .. } | CodexEntry::Other { .. } => {}
+            CodexEntry::AgentMessage { .. }
+            | CodexEntry::Usage { .. }
+            | CodexEntry::Other { .. } => {}
         }
     }
 

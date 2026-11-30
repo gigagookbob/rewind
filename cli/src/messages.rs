@@ -413,7 +413,13 @@ pub mod display {
         format!("Sessions: {count}")
     }
 
+    pub fn model_token_usage(model: &str, input: &str, output: &str) -> String {
+        format!("  {model}  in {input}  out {output}")
+    }
+
     pub const NO_SESSIONS: &str = "No sessions";
+    pub const TOKEN_USAGE_UNAVAILABLE: &str = "Token usage unavailable";
+    pub const UNKNOWN_MODEL: &str = "Unknown model";
 }
 
 /// Lines for `rwd today --dry-run`. Never include conversation text here.

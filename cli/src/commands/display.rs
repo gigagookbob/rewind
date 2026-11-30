@@ -1,7 +1,7 @@
 //! Terminal rendering and session statistics used by the information box.
 
 use super::collection::CollectedSource;
-use crate::analyzer;
+use crate::{analyzer, messages::display, parser::ModelUsage};
 
 // ANSI color codes — visible on both light and dark terminals.
 const CYAN: &str = "\x1b[36m";
@@ -110,20 +110,28 @@ fn info_box_rows(date: chrono::NaiveDate, sources: &[CollectedSource]) -> Vec<In
             .map(local);
         rows.push(InfoRow::Text(format_time_range(earliest, latest)));
 
-        let token_totals = collection
-            .sessions
-            .iter()
-            .filter_map(|s| s.token_usage)
-            .reduce(|(acc_in, acc_out), (i, o)| (acc_in + i, acc_out + o));
-        let count_line = match token_totals {
-            Some((total_in, total_out)) => crate::messages::display::session_count_with_tokens(
-                collection.sessions.len(),
-                &format_number(total_in),
-                &format_number(total_out),
-            ),
-            None => crate::messages::display::session_count(collection.sessions.len()),
-        };
-        rows.push(InfoRow::Text(count_line));
+        let mut usage = ModelUsage::default();
+        for session in &collection.sessions {
+            usage.merge(&session.model_usage);
+        }
+        let count = collection.sessions.len();
+        if let Some(total) = usage.total() {
+            rows.push(InfoRow::Text(display::session_count_with_tokens(
+                count,
+                &format_number(total.input),
+                &format_number(total.output),
+            )));
+            rows.extend(usage.iter().map(|(model, tokens)| {
+                InfoRow::Text(display::model_token_usage(
+                    model.unwrap_or(display::UNKNOWN_MODEL),
+                    &format_number(tokens.input),
+                    &format_number(tokens.output),
+                ))
+            }));
+        } else {
+            rows.push(InfoRow::Text(display::session_count(count)));
+            rows.push(InfoRow::Text(display::TOKEN_USAGE_UNAVAILABLE.to_string()));
+        }
     }
 
     rows
@@ -396,7 +404,7 @@ mod tests {
         }
     }
 
-    fn session(token_usage: Option<(u64, u64)>) -> CollectedSession {
+    fn session(model_usage: ModelUsage) -> CollectedSession {
         CollectedSession {
             task: SessionTask {
                 project: None,
@@ -409,7 +417,7 @@ mod tests {
             },
             first_activity: None,
             last_activity: None,
-            token_usage,
+            model_usage,
         }
     }
 
@@ -419,7 +427,7 @@ mod tests {
 
     #[test]
     fn test_preview_counts_only_target_day_messages_using_local_reference_metadata() {
-        let mut collected = session(None);
+        let mut collected = session(ModelUsage::default());
         collected.task.messages = vec![
             ("USER".into(), "old".into()),
             ("ASSISTANT".into(), "old reply".into()),
@@ -469,7 +477,11 @@ mod tests {
     fn test_info_box_rows_skip_sources_without_roots() {
         let sources = vec![
             source("Claude Code", Vec::new(), Vec::new()),
-            source("Codex", vec!["/codex".into()], vec![session(None)]),
+            source(
+                "Codex",
+                vec!["/codex".into()],
+                vec![session(ModelUsage::default())],
+            ),
         ];
 
         let rows = info_box_rows(date(), &sources);
@@ -511,7 +523,7 @@ mod tests {
                 },
                 first_activity: None,
                 last_activity: None,
-                token_usage: None,
+                model_usage: ModelUsage::default(),
             }],
         );
         source.collection.excluded = vec![("automated", 2)];
@@ -556,11 +568,32 @@ mod tests {
     }
 
     #[test]
-    fn test_info_box_rows_sum_token_usage_when_recorded() {
+    fn test_info_box_rows_show_unavailable_usage_for_active_source() {
+        let sources = vec![source(
+            "Codex",
+            vec!["/codex".into()],
+            vec![session(ModelUsage::default())],
+        )];
+
+        assert!(
+            info_box_rows(date(), &sources)
+                .contains(&InfoRow::Text("Token usage unavailable".into()))
+        );
+    }
+
+    #[test]
+    fn test_info_box_rows_sum_token_usage_by_model_across_sessions() {
+        use crate::parser::TokenCounts;
+
+        let mut first = ModelUsage::default();
+        first.record(Some("claude-sonnet"), TokenCounts::new(1_000, 20));
+        let mut second = ModelUsage::default();
+        second.record(Some("claude-sonnet"), TokenCounts::new(34, 3));
+        second.record(None, TokenCounts::new(200, 2));
         let sources = vec![source(
             "Claude Code",
             vec!["/claude".into()],
-            vec![session(Some((1_000, 20))), session(Some((234, 5)))],
+            vec![session(first), session(second)],
         )];
 
         let rows = info_box_rows(date(), &sources);
@@ -569,5 +602,7 @@ mod tests {
             crate::messages::display::session_count_with_tokens(2, "1,234", "25")
         )));
         assert!(rows.contains(&InfoRow::Text("? ~ ?".to_string())));
+        assert!(rows.contains(&InfoRow::Text("  claude-sonnet  in 1,034  out 23".into())));
+        assert!(rows.contains(&InfoRow::Text("  Unknown model  in 200  out 2".into())));
     }
 }

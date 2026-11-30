@@ -123,7 +123,7 @@ impl SourceAdapter for ClaudeAdapter {
             .map(|(session_id, runs)| (session_id.clone(), subagent::subagent_lines(runs)))
             .collect();
 
-        let mut sessions = build_sessions(&entries, &lines_by_session)?;
+        let mut sessions = build_sessions(&entries, &history_entries, window, &lines_by_session)?;
         for session in &mut sessions {
             let history: Vec<_> = history_entries
                 .iter()
@@ -380,6 +380,8 @@ fn entry_session_id(entry: &LogEntry) -> Option<&str> {
 /// Builds one `CollectedSession` per Claude session, in first-activity order.
 fn build_sessions(
     entries: &[LogEntry],
+    history: &[LogEntry],
+    window: parser::UtcDateWindow,
     lines_by_session: &HashMap<String, Vec<TimedLine>>,
 ) -> Result<Vec<CollectedSession>, parser::ParseError> {
     if entries.is_empty() {
@@ -405,24 +407,22 @@ fn build_sessions(
             .or_insert((ts, ts));
     }
 
-    let tokens: HashMap<String, (u64, u64)> = parser::summarize_entries(entries)
+    let prior_entries = history.iter().filter(|entry| {
+        parser::claude::entry_timestamp(entry).is_some_and(|ts| ts < window.start_utc)
+    });
+    let mut usage: HashMap<_, _> = parser::summarize_entries(entries, prior_entries)
         .into_iter()
-        .map(|s| {
-            let total_in =
-                s.total_input_tokens + s.total_cache_creation_tokens + s.total_cache_read_tokens;
-            (s.session_id, (total_in, s.total_output_tokens))
-        })
+        .map(|s| (s.session_id, s.model_usage))
         .collect();
 
     Ok(tasks
         .into_iter()
         .map(|task| {
             let range = activity.get(task.session_id.as_str()).copied();
-            let token_usage = tokens.get(&task.session_id).copied().unwrap_or((0, 0));
             CollectedSession {
                 first_activity: range.map(|(first, _)| first),
                 last_activity: range.map(|(_, last)| last),
-                token_usage: Some(token_usage),
+                model_usage: usage.remove(&task.session_id).unwrap_or_default(),
                 task,
             }
         })
@@ -627,7 +627,60 @@ mod tests {
         let ts = |s: &str| s.parse::<DateTime<Utc>>().expect("timestamp");
         assert_eq!(session.first_activity, Some(ts("2099-01-01T12:00:00Z")));
         assert_eq!(session.last_activity, Some(ts("2099-01-01T12:05:00Z")));
-        assert_eq!(session.token_usage, Some((112, 20)));
+        assert_eq!(
+            session.model_usage.total(),
+            Some(parser::TokenCounts::new(112, 20))
+        );
+    }
+
+    #[test]
+    fn test_collect_counts_claude_response_once_across_blocks_and_dates() {
+        let root = unique_temp_dir("rwd_test_claude_model_usage");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let window = parser::local_date_to_utc_window(date()).unwrap();
+        let response = |uuid: &str, id: &str, model: Option<&str>, output, timestamp| {
+            serde_json::json!({
+                "type": "assistant", "sessionId": "s1", "uuid": uuid, "timestamp": timestamp,
+                "message": {"id": id, "model": model, "content": [{"type": "text", "text": "answer"}],
+                    "usage": {"input_tokens": 10, "output_tokens": output, "cache_read_input_tokens": 8}}
+            })
+            .to_string()
+        };
+        let prior = window.start_utc - chrono::Duration::seconds(1);
+        let day = window.start_utc;
+        let synthetic = serde_json::json!({
+            "type": "assistant", "sessionId": "s1", "uuid": "synthetic", "timestamp": day,
+            "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "status"}],
+                "usage": {"input_tokens": 0, "output_tokens": 0}}
+        });
+        std::fs::write(
+            project.join("session.jsonl"),
+            [
+                response("a1", "prior", Some("claude-opus"), 5, prior),
+                response("a2", "prior", Some("claude-opus"), 5, day),
+                response("a3", "today", None, 1, day),
+                response("a4", "today", Some("claude-sonnet"), 8, day),
+                response("a5", "today-opus", Some("claude-opus"), 5, day),
+                synthetic.to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let collection = ClaudeAdapter::with_roots(vec![root.clone()])
+            .collect(&ctx(false))
+            .unwrap();
+        assert_eq!(
+            collection.sessions[0]
+                .model_usage
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![
+                (Some("claude-opus"), parser::TokenCounts::new(18, 5)),
+                (Some("claude-sonnet"), parser::TokenCounts::new(18, 8)),
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Parent session that ran one sync Explore agent (`a1`) and an async
