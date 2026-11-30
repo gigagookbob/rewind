@@ -291,7 +291,7 @@ mod cache_project_tests {
                         },
                         first_activity: None,
                         last_activity: None,
-                        token_usage: None,
+                        model_usage: Default::default(),
                     }],
                     ..sources::SourceCollection::default()
                 },

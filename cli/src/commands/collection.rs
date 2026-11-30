@@ -227,7 +227,7 @@ mod tests {
                     },
                     first_activity: None,
                     last_activity: None,
-                    token_usage: None,
+                    model_usage: Default::default(),
                 }],
                 fingerprint: SourceFingerprint {
                     input_digest: None,

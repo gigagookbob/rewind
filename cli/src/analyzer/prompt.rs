@@ -403,6 +403,9 @@ pub(super) fn codex_role_text(entry: &CodexEntry) -> Option<(String, String)> {
         CodexEntry::Other { entry_type, .. } if !entry_type.is_empty() => {
             Some((format!("EVENT:{entry_type}"), String::new()))
         }
+        CodexEntry::Usage { event, .. } => {
+            Some((format!("EVENT:{}", event.entry_type()), String::new()))
+        }
         // Inter-agent messages used to parse as `Other` of type
         // `response_item`; keep that marker so parent prompts stay the same.
         // A subagent's task and result come from its own rollout instead.

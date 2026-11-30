@@ -1,11 +1,15 @@
 // Reads log files and transforms them into structured data.
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
+use serde::{Deserialize, Deserializer};
 
 // Antigravity submodule: transcript_full.jsonl and agy history.jsonl reading.
 pub mod antigravity;
 pub mod claude;
 pub mod roots;
+mod usage;
+
+pub use usage::{ModelUsage, TokenCounts};
 
 // Codex submodule: OpenAI Codex CLI session log parsing.
 // Types are accessed via parser::codex:: namespace to avoid name conflicts with Claude types.
@@ -13,6 +17,15 @@ pub mod codex;
 
 // TODO: Replace with a dedicated error type via thiserror.
 pub type ParseError = Box<dyn std::error::Error>;
+
+/// Ignore malformed optional metadata without dropping the conversation entry.
+fn deserialize_optional_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(|value| T::deserialize(value).ok())
+}
 
 /// Local JSONL position, assigned by the file reader, never by log payloads.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

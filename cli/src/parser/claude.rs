@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
-use super::roots;
+use super::{ModelUsage, TokenCounts, roots};
 
 // === Data type definitions ===
 
@@ -141,6 +141,8 @@ pub struct AssistantEntry {
     pub timestamp: DateTime<Utc>,
     pub session_id: String,
     pub uuid: String,
+    #[serde(default, deserialize_with = "super::deserialize_optional_field")]
+    pub request_id: Option<String>,
     #[serde(default)]
     pub entrypoint: Option<String>,
     #[serde(default)]
@@ -154,6 +156,8 @@ pub struct AssistantEntry {
 /// Detailed structure of an assistant message.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AssistantMessage {
+    #[serde(default, deserialize_with = "super::deserialize_optional_field")]
+    pub id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -198,15 +202,45 @@ pub enum ContentBlock {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Usage {
     #[serde(default)]
-    pub input_tokens: u64,
+    pub input_tokens: Option<u64>,
     #[serde(default)]
-    pub output_tokens: u64,
+    pub output_tokens: Option<u64>,
     /// Input tokens newly stored in the cache.
     #[serde(default)]
     pub cache_creation_input_tokens: u64,
     /// Input tokens read from the cache.
     #[serde(default)]
     pub cache_read_input_tokens: u64,
+}
+
+impl AssistantEntry {
+    fn recorded_usage(&self) -> Option<(&str, Option<&str>, TokenCounts)> {
+        let message = self.message.as_ref()?;
+        let usage = message.usage.as_ref()?;
+        let input = usage
+            .input_tokens?
+            .saturating_add(usage.cache_creation_input_tokens)
+            .saturating_add(usage.cache_read_input_tokens);
+        let output = usage.output_tokens?;
+        let model = message
+            .model
+            .as_deref()
+            .filter(|name| !name.trim().is_empty());
+        // Claude Code logs status messages as zero-token synthetic responses.
+        if model == Some("<synthetic>") && input == 0 && output == 0 {
+            return None;
+        }
+        let id = [message.id.as_deref(), self.request_id.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|id| !id.is_empty())
+            .unwrap_or(&self.uuid);
+        Some((
+            id,
+            model.filter(|name| *name != "<synthetic>"),
+            TokenCounts::new(input, output),
+        ))
+    }
 }
 
 /// Progress entry (agent task progress, etc.).
@@ -247,10 +281,7 @@ pub struct SessionSummary {
     pub user_count: usize,
     pub assistant_count: usize,
     pub tool_use_count: usize,
-    pub total_input_tokens: u64,
-    pub total_output_tokens: u64,
-    pub total_cache_creation_tokens: u64,
-    pub total_cache_read_tokens: u64,
+    pub model_usage: ModelUsage,
 }
 
 // === File discovery functions ===
@@ -674,9 +705,23 @@ pub fn filter_automated_sessions(
     }
 }
 
-/// Groups parsed entries by session and produces per-session summaries.
-pub fn summarize_entries(entries: &[LogEntry]) -> Vec<SessionSummary> {
+/// Groups target-day entries by session, counting each model response once.
+pub fn summarize_entries<'a>(
+    entries: &'a [LogEntry],
+    prior_entries: impl Iterator<Item = &'a LogEntry>,
+) -> Vec<SessionSummary> {
     let mut sessions: HashMap<String, SessionSummary> = HashMap::new();
+    // A response split across midnight belongs to the day it was first recorded.
+    let prior_responses: HashSet<_> = prior_entries
+        .filter_map(|entry| match entry {
+            LogEntry::Assistant(assistant) => {
+                let (id, _, _) = assistant.recorded_usage()?;
+                (!id.is_empty()).then_some((assistant.session_id.as_str(), id))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut responses = HashMap::<_, (Option<&str>, TokenCounts)>::new();
 
     for entry in entries {
         let session_id = match entry {
@@ -693,10 +738,7 @@ pub fn summarize_entries(entries: &[LogEntry]) -> Vec<SessionSummary> {
                 user_count: 0,
                 assistant_count: 0,
                 tool_use_count: 0,
-                total_input_tokens: 0,
-                total_output_tokens: 0,
-                total_cache_creation_tokens: 0,
-                total_cache_read_tokens: 0,
+                model_usage: ModelUsage::default(),
             });
 
         match entry {
@@ -709,11 +751,21 @@ pub fn summarize_entries(entries: &[LogEntry]) -> Vec<SessionSummary> {
                             summary.tool_use_count += 1;
                         }
                     }
-                    if let Some(usage) = &msg.usage {
-                        summary.total_input_tokens += usage.input_tokens;
-                        summary.total_output_tokens += usage.output_tokens;
-                        summary.total_cache_creation_tokens += usage.cache_creation_input_tokens;
-                        summary.total_cache_read_tokens += usage.cache_read_input_tokens;
+                }
+                if let Some((id, model, tokens)) = e.recorded_usage() {
+                    let key = (e.session_id.as_str(), id);
+                    if id.is_empty() {
+                        summary.model_usage.record(model, tokens);
+                    } else if !prior_responses.contains(&key) {
+                        responses
+                            .entry(key)
+                            .and_modify(|(known_model, total)| {
+                                // Streamed blocks may repeat cumulative usage from the same response.
+                                *known_model = known_model.or(model);
+                                total.input = total.input.max(tokens.input);
+                                total.output = total.output.max(tokens.output);
+                            })
+                            .or_insert((model, tokens));
                     }
                 }
             }
@@ -722,6 +774,11 @@ pub fn summarize_entries(entries: &[LogEntry]) -> Vec<SessionSummary> {
         }
     }
 
+    for ((session_id, _), (model, tokens)) in responses {
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.model_usage.record(model, tokens);
+        }
+    }
     sessions.into_values().collect()
 }
 
@@ -762,8 +819,8 @@ mod tests {
             assert_eq!(msg.content.len(), 1);
             assert!(matches!(msg.content[0], ContentBlock::Text { .. }));
             let usage = msg.usage.unwrap();
-            assert_eq!(usage.input_tokens, 100);
-            assert_eq!(usage.output_tokens, 50);
+            assert_eq!(usage.input_tokens, Some(100));
+            assert_eq!(usage.output_tokens, Some(50));
         } else {
             panic!("Expected Assistant entry");
         }
@@ -902,11 +959,14 @@ mod tests {
             )
             .unwrap(),
         ];
-        let summaries = summarize_entries(&entries);
+        let summaries = summarize_entries(&entries, std::iter::empty());
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].user_count, 2);
         assert_eq!(summaries[0].assistant_count, 1);
-        assert_eq!(summaries[0].total_input_tokens, 10);
+        assert_eq!(
+            summaries[0].model_usage.total(),
+            Some(TokenCounts::new(10, 5))
+        );
     }
 
     #[test]
@@ -991,7 +1051,7 @@ mod tests {
         ];
 
         let filtered = filter_automated_sessions(entries, false);
-        let summaries = summarize_entries(&filtered.entries);
+        let summaries = summarize_entries(&filtered.entries, std::iter::empty());
 
         assert_eq!(filtered.counts.interactive, 1);
         assert_eq!(filtered.counts.automated, 1);
@@ -1013,7 +1073,7 @@ mod tests {
         ];
 
         let filtered = filter_automated_sessions(entries, true);
-        let summaries = summarize_entries(&filtered.entries);
+        let summaries = summarize_entries(&filtered.entries, std::iter::empty());
 
         assert_eq!(filtered.counts.interactive, 1);
         assert_eq!(filtered.counts.automated, 1);
@@ -1038,7 +1098,7 @@ mod tests {
         ];
 
         let filtered = filter_automated_sessions(entries, false);
-        let summaries = summarize_entries(&filtered.entries);
+        let summaries = summarize_entries(&filtered.entries, std::iter::empty());
 
         assert_eq!(filtered.counts.interactive, 1);
         assert_eq!(filtered.counts.automated, 2);
@@ -1113,7 +1173,7 @@ mod tests {
         ];
 
         let filtered = filter_automated_sessions(entries, false);
-        let summaries = summarize_entries(&filtered.entries);
+        let summaries = summarize_entries(&filtered.entries, std::iter::empty());
 
         assert_eq!(filtered.counts.interactive, 1);
         assert_eq!(filtered.counts.automated, 0);
@@ -1142,7 +1202,7 @@ mod tests {
         ];
 
         let filtered = filter_automated_sessions(entries, false);
-        let summaries = summarize_entries(&filtered.entries);
+        let summaries = summarize_entries(&filtered.entries, std::iter::empty());
 
         assert_eq!(filtered.counts.interactive, 0);
         assert_eq!(filtered.counts.automated, 0);

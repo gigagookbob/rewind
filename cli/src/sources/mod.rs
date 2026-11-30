@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use crate::analyzer::SessionTask;
 use crate::config::Config;
-use crate::parser::ParseError;
+use crate::parser::{ModelUsage, ParseError};
 
 /// One agent's log source. Adapters only read files; they never write.
 pub trait SourceAdapter {
@@ -56,8 +56,7 @@ pub struct CollectedSession {
     pub task: SessionTask,
     pub first_activity: Option<DateTime<Utc>>,
     pub last_activity: Option<DateTime<Utc>>,
-    /// (input, output) totals when the source records token usage.
-    pub token_usage: Option<(u64, u64)>,
+    pub model_usage: ModelUsage,
 }
 
 /// Per-source counts stored in the cache to detect new activity.

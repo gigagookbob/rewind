@@ -13,6 +13,8 @@ use std::io::BufRead;
 use std::path::Path;
 use std::time::Duration;
 
+use super::TokenCounts;
+
 /// User prompt step. Verified: all 86 USER_INPUT lines wrap the typed text
 /// in <USER_REQUEST>.
 pub const STEP_USER_INPUT: &str = "USER_INPUT";
@@ -45,6 +47,41 @@ pub struct TranscriptStep {
     /// Model reasoning. Only PLANNER_RESPONSE carries it.
     pub thinking: Option<String>,
     pub tool_calls: Vec<ToolCall>,
+    #[serde(flatten)]
+    pub usage: TranscriptUsage,
+}
+
+/// Usage fields exported by Antigravity when available.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct TranscriptUsage {
+    #[serde(deserialize_with = "super::deserialize_optional_field")]
+    pub model: Option<String>,
+    #[serde(deserialize_with = "super::deserialize_optional_field")]
+    input_tokens: Option<u64>,
+    #[serde(deserialize_with = "super::deserialize_optional_field")]
+    output_tokens: Option<u64>,
+    #[serde(deserialize_with = "super::deserialize_optional_field")]
+    cache_read_tokens: Option<u64>,
+}
+
+impl TranscriptUsage {
+    pub fn fill_missing_from(&mut self, other: &mut Self) {
+        if self.model.is_none() {
+            self.model = other.model.take();
+        }
+        self.input_tokens = self.input_tokens.or(other.input_tokens);
+        self.output_tokens = self.output_tokens.or(other.output_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.or(other.cache_read_tokens);
+    }
+
+    pub fn tokens(&self) -> Option<TokenCounts> {
+        Some(TokenCounts::new(
+            self.input_tokens?
+                .saturating_add(self.cache_read_tokens.unwrap_or_default()),
+            self.output_tokens?,
+        ))
+    }
 }
 
 /// Tool call made by the model.
