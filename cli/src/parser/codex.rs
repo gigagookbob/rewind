@@ -39,6 +39,10 @@ pub enum CodexEntry {
         session_id: String,
         cwd: String,
         model_provider: String,
+        /// How the session was started, when `source` is a string: `cli`,
+        /// `vscode`, or `exec`. A subagent's `source` is an object and
+        /// leaves this empty.
+        source: Option<String>,
         subagent_source: Option<String>,
         agent_role: Option<String>,
         agent_nickname: Option<String>,
@@ -160,8 +164,17 @@ fn parse_usage_event(entry_type: &str, payload: &serde_json::Value) -> Option<Us
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexSessionKind {
     Interactive,
+    /// Spawned by another Codex session.
     Subagent,
+    /// Started without a person at the prompt (`codex exec`, the SDK).
+    Automated,
 }
+
+/// `session_meta.source` of non-interactive runs. Verified on 16 local
+/// rollouts: all come from `codex exec`, the TypeScript SDK, or one-shot
+/// calls the desktop app makes itself, and none has more than a few turns
+/// typed by a person.
+const SOURCE_EXEC: &str = "exec";
 
 fn collect_json_string_leaves(value: &serde_json::Value, out: &mut Vec<String>) {
     match value {
@@ -276,24 +289,31 @@ fn extract_subagent_source(payload: &serde_json::Value) -> Option<String> {
 }
 
 /// Returns `Subagent` if any `SessionMeta` entry carries an explicit hard
-/// signal (`source.subagent`, `agent_role`, or `agent_nickname`); otherwise
-/// `Interactive`. Conservative by design: a single hard signal in any merged
-/// entry classifies the whole session as a subagent.
+/// signal (`source.subagent`, `agent_role`, or `agent_nickname`), then
+/// `Automated` if any says `source: "exec"`; otherwise `Interactive`.
+/// Conservative by design: a single signal in any merged entry classifies
+/// the whole session.
 pub fn classify_codex_session(entries: &[CodexEntry]) -> CodexSessionKind {
+    let mut kind = CodexSessionKind::Interactive;
     for entry in entries {
-        if let CodexEntry::SessionMeta {
+        let CodexEntry::SessionMeta {
+            source,
             subagent_source,
             agent_role,
             agent_nickname,
             ..
         } = entry
-            && (subagent_source.is_some() || agent_role.is_some() || agent_nickname.is_some())
-        {
+        else {
+            continue;
+        };
+        if subagent_source.is_some() || agent_role.is_some() || agent_nickname.is_some() {
             return CodexSessionKind::Subagent;
         }
+        if source.as_deref() == Some(SOURCE_EXEC) {
+            kind = CodexSessionKind::Automated;
+        }
     }
-
-    CodexSessionKind::Interactive
+    kind
 }
 
 impl CodexEntry {
@@ -333,6 +353,7 @@ impl CodexEntry {
                     session_id,
                     cwd,
                     model_provider,
+                    source: payload.get("source").and_then(optional_non_empty_string),
                     subagent_source,
                     agent_role,
                     agent_nickname,
@@ -775,6 +796,7 @@ enum CodexEntryFingerprint {
         session_id: String,
         cwd: String,
         model_provider: String,
+        source: Option<String>,
         subagent_source: Option<String>,
         agent_role: Option<String>,
         agent_nickname: Option<String>,
@@ -814,6 +836,7 @@ fn entry_fingerprint(entry: &CodexEntry) -> CodexEntryFingerprint {
             session_id,
             cwd,
             model_provider,
+            source,
             subagent_source,
             agent_role,
             agent_nickname,
@@ -825,6 +848,7 @@ fn entry_fingerprint(entry: &CodexEntry) -> CodexEntryFingerprint {
             session_id: session_id.clone(),
             cwd: cwd.clone(),
             model_provider: model_provider.clone(),
+            source: source.clone(),
             subagent_source: subagent_source.clone(),
             agent_role: agent_role.clone(),
             agent_nickname: agent_nickname.clone(),
@@ -1248,6 +1272,7 @@ mod tests {
             session_id: session_id.to_string(),
             cwd: cwd.to_string(),
             model_provider: "openai".to_string(),
+            source: None,
             subagent_source: subagent_source.map(str::to_string),
             agent_role: agent_role.map(str::to_string),
             agent_nickname: agent_nickname.map(str::to_string),
@@ -1271,6 +1296,27 @@ mod tests {
             classify_codex_session(&entries),
             CodexSessionKind::Interactive
         );
+    }
+
+    #[test]
+    fn test_classify_codex_session_exec_source_is_automated() {
+        let meta = |source: &str| {
+            let json = format!(
+                r#"{{"timestamp":"2026-04-22T09:00:00Z","type":"session_meta","payload":{{"id":"s","cwd":"/p","model_provider":"openai","source":"{source}"}}}}"#
+            );
+            CodexEntry::from_raw(serde_json::from_str(&json).expect("meta"))
+        };
+
+        assert_eq!(
+            classify_codex_session(&[meta("exec")]),
+            CodexSessionKind::Automated
+        );
+        for interactive in ["cli", "vscode"] {
+            assert_eq!(
+                classify_codex_session(&[meta(interactive)]),
+                CodexSessionKind::Interactive
+            );
+        }
     }
 
     #[test]
@@ -1465,6 +1511,7 @@ mod tests {
                 session_id: "s1".to_string(),
                 cwd: "/p".to_string(),
                 model_provider: "openai".to_string(),
+                source: None,
                 subagent_source: None,
                 agent_role: None,
                 agent_nickname: None,
@@ -1535,6 +1582,7 @@ mod tests {
                 session_id: "s1".to_string(),
                 cwd: "/p".to_string(),
                 model_provider: "openai".to_string(),
+                source: None,
                 subagent_source: None,
                 agent_role: None,
                 agent_nickname: None,
@@ -1588,6 +1636,7 @@ mod tests {
                 session_id: "s1".to_string(),
                 cwd: "/p".to_string(),
                 model_provider: "openai".to_string(),
+                source: None,
                 subagent_source: None,
                 agent_role: None,
                 agent_nickname: None,
@@ -1620,6 +1669,7 @@ mod tests {
                 session_id: "s1".to_string(),
                 cwd: "/p".to_string(),
                 model_provider: "openai".to_string(),
+                source: None,
                 subagent_source: None,
                 agent_role: None,
                 agent_nickname: None,
@@ -1659,6 +1709,7 @@ mod tests {
                 session_id: "s1".to_string(),
                 cwd: "/p".to_string(),
                 model_provider: "openai".to_string(),
+                source: None,
                 subagent_source: None,
                 agent_role: None,
                 agent_nickname: None,

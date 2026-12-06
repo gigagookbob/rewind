@@ -155,7 +155,7 @@ enabled = false
 ```bash
 rwd today              # Analyze today's AI sessions → save to Obsidian Daily Notes
 rwd today --lang ko    # Override output language for this run
-rwd today --include-automated  # Include automated Claude sessions for this run
+rwd today --include-automated  # Include automated Claude and Codex sessions for this run
 rwd today --dry-run    # List the sessions that would be analyzed, without calling the LLM
 rwd slack              # Generate Slack-ready message → copy to clipboard
 rwd config             # Change settings (interactive menu)

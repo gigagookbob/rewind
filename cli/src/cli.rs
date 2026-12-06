@@ -68,7 +68,7 @@ Examples:
         /// Ignore cache and force fresh analysis
         #[arg(long)]
         no_cache: bool,
-        /// Include automated Claude sessions (default excludes them)
+        /// Include automated Claude and Codex sessions (default excludes them)
         #[arg(long)]
         include_automated: bool,
         /// List the sessions that would be analyzed without calling the LLM

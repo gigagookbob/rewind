@@ -15,6 +15,8 @@ use crate::{analyzer, config, parser};
 
 /// Exclusion reason for sessions spawned by another Codex session.
 pub const EXCLUDED_SUBAGENT: &str = "subagent";
+/// Exclusion reason for `codex exec` and SDK runs.
+pub const EXCLUDED_AUTOMATED: &str = "automated";
 /// Name used when a subagent rollout has no `agent_nickname`.
 const SUBAGENT_NAME_DEFAULT: &str = "subagent";
 /// Steps followed up `parent_thread_id` links. Measured chains are at most 2
@@ -116,10 +118,20 @@ impl SourceAdapter for CodexAdapter {
         }
 
         let mut subagent_rollouts = Vec::new();
+        let mut excluded_automated = 0;
         let mut sessions = Vec::new();
         for (merge_key, mut entries) in merged_entries {
-            let is_subagent =
-                codex::classify_codex_session(&entries) == codex::CodexSessionKind::Subagent;
+            let kind = codex::classify_codex_session(&entries);
+            // `codex exec` and SDK runs have nobody at the prompt; like
+            // Claude's automated sessions they stay out unless asked for.
+            if kind == codex::CodexSessionKind::Automated && !ctx.include_automated {
+                let active_today = activity_timestamps(&entries).any(|ts| window.contains(ts));
+                if active_today {
+                    excluded_automated += 1;
+                }
+                continue;
+            }
+            let is_subagent = kind == codex::CodexSessionKind::Subagent;
             let model_usage = if is_subagent {
                 parser::ModelUsage::default()
             } else {
@@ -204,18 +216,21 @@ impl SourceAdapter for CodexAdapter {
                 entry_count,
             },
             sessions: collected,
-            excluded: vec![(
-                EXCLUDED_SUBAGENT,
-                subagent_rollouts
-                    .iter()
-                    .filter(|(_, entries)| {
-                        entries
-                            .iter()
-                            .filter_map(codex::entry_timestamp)
-                            .any(|ts| window.contains(ts))
-                    })
-                    .count(),
-            )],
+            excluded: vec![
+                (
+                    EXCLUDED_SUBAGENT,
+                    subagent_rollouts
+                        .iter()
+                        .filter(|(_, entries)| {
+                            entries
+                                .iter()
+                                .filter_map(codex::entry_timestamp)
+                                .any(|ts| window.contains(ts))
+                        })
+                        .count(),
+                ),
+                (EXCLUDED_AUTOMATED, excluded_automated),
+            ],
             verbose_lines: vec![crate::messages::verbose::subagents(
                 self.display_name(),
                 attachment.attached,
@@ -797,7 +812,10 @@ mod tests {
         std::fs::write(&leaf, log).unwrap();
         let collection = collect(vec![base.clone()]);
         assert_eq!(collection.sessions.len(), 1);
-        assert_eq!(collection.excluded, vec![(EXCLUDED_SUBAGENT, 1)]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_SUBAGENT, 1), (EXCLUDED_AUTOMATED, 0)]
+        );
         assert!(
             collection.sessions[0]
                 .task
@@ -981,6 +999,69 @@ mod tests {
         assert_eq!(catalog["m3"].location.line, 3);
     }
 
+    /// One `codex exec` run and one session typed in the CLI.
+    fn write_exec_and_interactive(day_dir: &std::path::Path) {
+        std::fs::create_dir_all(day_dir).expect("day dir");
+        write_codex_rollout(
+            &day_dir.join("rollout-exec.jsonl"),
+            "codex-exec",
+            "/p",
+            r#","source":"exec""#,
+        );
+        write_codex_rollout(
+            &day_dir.join("rollout-cli.jsonl"),
+            "codex-cli",
+            "/p",
+            r#","source":"cli""#,
+        );
+    }
+
+    fn session_ids(collection: &SourceCollection) -> Vec<&str> {
+        collection
+            .sessions
+            .iter()
+            .map(|session| session.task.session_id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn test_collect_excludes_exec_sessions_by_default() {
+        let base = unique_temp_dir("rwd_test_sources_codex_exec_excluded");
+        write_exec_and_interactive(&base.join("2099/01/01"));
+
+        let collection = collect(vec![base.clone()]);
+        std::fs::remove_dir_all(&base).ok();
+
+        assert_eq!(session_ids(&collection), vec!["codex-cli"]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_SUBAGENT, 0), (EXCLUDED_AUTOMATED, 1)]
+        );
+    }
+
+    #[test]
+    fn test_collect_includes_exec_sessions_with_flag() {
+        let base = unique_temp_dir("rwd_test_sources_codex_exec_included");
+        write_exec_and_interactive(&base.join("2099/01/01"));
+
+        let collection = CodexAdapter::with_roots(vec![base.clone()])
+            .collect(&CollectContext {
+                date: date(),
+                config: None,
+                include_automated: true,
+            })
+            .expect("collect");
+        std::fs::remove_dir_all(&base).ok();
+
+        let mut ids = session_ids(&collection);
+        ids.sort();
+        assert_eq!(ids, vec!["codex-cli", "codex-exec"]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_SUBAGENT, 0), (EXCLUDED_AUTOMATED, 0)]
+        );
+    }
+
     #[test]
     fn test_collect_excludes_explicit_subagent_sessions() {
         let base = unique_temp_dir("rwd_test_sources_codex_subagent_excluded");
@@ -999,7 +1080,10 @@ mod tests {
 
         assert_eq!(collection.roots, vec![root]);
         assert!(collection.sessions.is_empty());
-        assert_eq!(collection.excluded, vec![(EXCLUDED_SUBAGENT, 1)]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_SUBAGENT, 1), (EXCLUDED_AUTOMATED, 0)]
+        );
         assert_eq!(collection.fingerprint, SourceFingerprint::default());
     }
 
@@ -1074,7 +1158,10 @@ mod tests {
         // The session metadata (with the worktree cwd) stays first in the prompt.
         assert_eq!(task.messages.first().map(|(r, _)| r.as_str()), Some("META"));
         assert!(task.messages[0].1.contains(worktree_cwd));
-        assert_eq!(collection.excluded, vec![(EXCLUDED_SUBAGENT, 0)]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_SUBAGENT, 0), (EXCLUDED_AUTOMATED, 0)]
+        );
     }
 
     #[test]
@@ -1232,7 +1319,10 @@ mod tests {
                 entry_count: 5,
             }
         );
-        assert_eq!(collection.excluded, vec![(EXCLUDED_SUBAGENT, 1)]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_SUBAGENT, 1), (EXCLUDED_AUTOMATED, 0)]
+        );
         assert_eq!(
             collection.verbose_lines,
             vec!["[discover] Codex subagents: 1 attached".to_string()]
@@ -1280,7 +1370,10 @@ mod tests {
             ),
             "{prompt}"
         );
-        assert_eq!(collection.excluded, vec![(EXCLUDED_SUBAGENT, 2)]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_SUBAGENT, 2), (EXCLUDED_AUTOMATED, 0)]
+        );
     }
 
     #[test]
