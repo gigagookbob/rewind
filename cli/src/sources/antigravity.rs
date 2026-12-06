@@ -159,7 +159,7 @@ fn load_conversations(
                 continue;
             }
             stats.found += 1;
-            if modified_before(&transcript, window_start) {
+            if super::modified_before(&transcript, window_start) {
                 stats.unmodified += 1;
                 continue;
             }
@@ -193,16 +193,6 @@ fn load_conversations(
         }
     }
     conversations
-}
-
-/// True when the file was last written before `start`. Such a file cannot
-/// hold steps from the target date, so it is not opened. The modification
-/// time is never used as activity time. Unknown times count as recent.
-fn modified_before(path: &Path, start: DateTime<Utc>) -> bool {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .map(|modified| DateTime::<Utc>::from(modified) < start)
-        .unwrap_or(false)
 }
 
 /// Orders steps by `step_index` and drops repeats of the same index, which

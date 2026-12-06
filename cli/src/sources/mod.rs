@@ -11,7 +11,7 @@ pub mod subagent;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::analyzer::SessionTask;
 use crate::config::Config;
@@ -76,4 +76,15 @@ pub fn registered_adapters() -> Vec<Box<dyn SourceAdapter>> {
         Box::new(codex::CodexAdapter::default()),
         Box::new(antigravity::AntigravityAdapter::default()),
     ]
+}
+
+/// True when the file was last written before `start`. Such a file cannot
+/// hold activity from the target date, so its body is not read. The
+/// modification time is never used as activity time. Unknown times count as
+/// recent.
+fn modified_before(path: &Path, start: DateTime<Utc>) -> bool {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .map(|modified| DateTime::<Utc>::from(modified) < start)
+        .unwrap_or(false)
 }
