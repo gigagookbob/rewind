@@ -114,7 +114,7 @@ Dependency direction: `commands` and `doctor` → `sources` → `parser` and `an
 ### Codex
 
 - Adapter: `sources/codex.rs` (id `codex`)
-- Log location: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`
+- Log location: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, also compressed as `.jsonl.zst`; archived sessions in `~/.codex/archived_sessions/` (flat)
 - Format: Each line is `{"timestamp", "type", "payload"}` JSON object
 - Entry types: session_meta, response_item, event_msg, turn_context
 - Parser: Two-stage conversion (CodexRawEntry → CodexEntry)
