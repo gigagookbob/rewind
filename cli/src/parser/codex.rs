@@ -524,15 +524,70 @@ pub fn list_session_files_for_date(
     for entry in std::fs::read_dir(&date_path)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_file()
-            && let Some(ext) = path.extension()
-            && ext == "jsonl"
-        {
+        if path.is_file() && is_rollout_file(&path) {
             files.push(path);
         }
     }
 
     Ok(files)
+}
+
+const ROLLOUT_SUFFIX: &str = ".jsonl";
+/// Codex compresses rollouts it is done writing to `<name>.jsonl.zst`.
+/// Verified locally: 1,089 of 1,091 rollouts are stored this way.
+const COMPRESSED_SUFFIX: &str = ".zst";
+
+/// True for `*.jsonl` and `*.jsonl.zst`. A compressed rollout is left out
+/// while its plain twin still exists, so one rollout is never read twice.
+fn is_rollout_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name.ends_with(ROLLOUT_SUFFIX) {
+        return true;
+    }
+    name.strip_suffix(COMPRESSED_SUFFIX).is_some_and(|plain| {
+        plain.ends_with(ROLLOUT_SUFFIX) && !path.with_file_name(plain).exists()
+    })
+}
+
+/// Opens a rollout for line-by-line reading. A `.zst` rollout is decompressed
+/// while it is read, so the whole file is never held in memory.
+fn open_rollout_reader(path: &Path) -> Result<Box<dyn BufRead>, super::ParseError> {
+    let file = std::fs::File::open(path)?;
+    let compressed = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(COMPRESSED_SUFFIX));
+    if compressed {
+        let decoder = zstd::stream::read::Decoder::new(file)?;
+        Ok(Box::new(std::io::BufReader::new(decoder)))
+    } else {
+        Ok(Box::new(std::io::BufReader::new(file)))
+    }
+}
+
+/// Reads only the `session_meta` entries at the top of a rollout and stops at
+/// the first other entry. Used for rollouts with no activity on the target
+/// date: their id and spawn info still link subagents to parents, but their
+/// body (3 GB locally once decompressed) is not needed.
+pub fn parse_codex_session_meta_head(path: &Path) -> Result<Vec<CodexEntry>, super::ParseError> {
+    let mut entries = Vec::new();
+    for line in open_rollout_reader(path)?.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(raw) = serde_json::from_str::<CodexRawEntry>(&line) else {
+            break;
+        };
+        let entry = CodexEntry::from_raw(raw);
+        if !matches!(entry, CodexEntry::SessionMeta { .. }) {
+            break;
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
 }
 
 /// Rollouts stay in their start-date folder when resumed. Scan all valid
@@ -626,11 +681,10 @@ pub fn filter_entries_by_local_date(entries: Vec<CodexEntry>, date: NaiveDate) -
         .collect()
 }
 
-/// Parses a JSONL file into a vector of CodexEntry.
+/// Parses a rollout (`.jsonl` or `.jsonl.zst`) into a vector of CodexEntry.
 /// Skips invalid lines with a warning.
 pub fn parse_codex_jsonl_file(path: &Path) -> Result<Vec<CodexEntry>, super::ParseError> {
-    let file = std::fs::File::open(path)?;
-    let reader = std::io::BufReader::new(file);
+    let reader = open_rollout_reader(path)?;
     let mut entries = Vec::new();
     let mut response_user_indices = HashSet::new();
     let mut event_users: HashMap<String, Vec<DateTime<Utc>>> = HashMap::new();
@@ -924,6 +978,82 @@ mod tests {
                 .unwrap();
         std::fs::remove_dir_all(&base).unwrap();
         assert_eq!(files, vec![old_file]);
+    }
+
+    const USER_LINE: &str = r#"{"timestamp":"2099-01-01T12:01:00Z","type":"event_msg","payload":{"type":"user_message","message":"hello"}}"#;
+
+    fn write_zst(path: &Path, text: &str) {
+        let compressed = zstd::encode_all(text.as_bytes(), 0).expect("compress");
+        std::fs::write(path, compressed).expect("write zst");
+    }
+
+    #[test]
+    fn test_list_session_files_for_date_includes_zst_rollouts() {
+        let base = std::env::temp_dir().join(format!("rwd_zst_listing_{}", std::process::id()));
+        let day = base.join("2099/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        for name in [
+            "rollout-a.jsonl",
+            "rollout-b.jsonl.zst",
+            "rollout-c.jsonl",
+            // Same rollout in both forms: only the plain one is read.
+            "rollout-c.jsonl.zst",
+            "notes.txt",
+            "other.zst",
+        ] {
+            std::fs::write(day.join(name), "").unwrap();
+        }
+        let mut files =
+            list_session_files_for_date(&base, NaiveDate::from_ymd_opt(2099, 1, 1).unwrap())
+                .unwrap();
+        files.sort();
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                day.join("rollout-a.jsonl"),
+                day.join("rollout-b.jsonl.zst"),
+                day.join("rollout-c.jsonl"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_codex_jsonl_file_reads_zst_rollout() {
+        let path = std::env::temp_dir().join(format!(
+            "rwd-codex-compressed-{}.jsonl.zst",
+            std::process::id()
+        ));
+        write_zst(&path, &format!("{USER_LINE}\n"));
+        let entries = parse_codex_jsonl_file(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let [CodexEntry::UserMessage { text, .. }] = entries.as_slice() else {
+            panic!("expected one user entry, got {entries:?}")
+        };
+        assert_eq!(text, "hello");
+    }
+
+    #[test]
+    fn test_parse_codex_session_meta_head_stops_at_first_other_entry() {
+        let meta = |id: &str| {
+            format!(
+                r#"{{"timestamp":"2099-01-01T12:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/p","model_provider":"openai"}}}}"#
+            )
+        };
+        let log = format!("{}\n{USER_LINE}\n{}\n", meta("own"), meta("later"));
+        let dir = std::env::temp_dir();
+        let plain = dir.join(format!("rwd-codex-head-{}.jsonl", std::process::id()));
+        let compressed = dir.join(format!("rwd-codex-head-{}.jsonl.zst", std::process::id()));
+        std::fs::write(&plain, &log).unwrap();
+        write_zst(&compressed, &log);
+        for path in [&plain, &compressed] {
+            let entries = parse_codex_session_meta_head(path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let [CodexEntry::SessionMeta { session_id, .. }] = entries.as_slice() else {
+                panic!("expected only the leading meta, got {entries:?}")
+            };
+            assert_eq!(session_id, "own");
+        }
     }
 
     #[test]

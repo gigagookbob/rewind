@@ -1,4 +1,5 @@
-//! Codex adapter: reads `<root>/YYYY/MM/DD/rollout-*.jsonl` session logs.
+//! Codex adapter: reads `<root>/YYYY/MM/DD/rollout-*.jsonl` session logs,
+//! including the `.jsonl.zst` form Codex compresses finished rollouts into.
 //! Subagent rollouts are not sessions; their task and result are spliced
 //! into the interactive parent's prompt.
 
@@ -78,7 +79,14 @@ impl SourceAdapter for CodexAdapter {
             };
 
             for file in session_files {
-                let Ok(entries) = codex::parse_codex_jsonl_file(&file) else {
+                // A rollout last written before the target date holds no
+                // activity for it; only its session meta is read.
+                let parsed = if super::modified_before(&file, window.start_utc) {
+                    codex::parse_codex_session_meta_head(&file)
+                } else {
+                    codex::parse_codex_jsonl_file(&file)
+                };
+                let Ok(entries) = parsed else {
                     continue;
                 };
                 let entries: Vec<_> = entries
@@ -559,7 +567,39 @@ mod tests {
         chrono::NaiveDate::from_ymd_opt(2099, 1, 1).expect("date")
     }
 
+    const YEAR_2000_SECS: u64 = 946_684_800;
+
+    fn set_modified(file: &std::path::Path, secs_since_epoch: u64) {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs_since_epoch);
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .expect("open rollout")
+            .set_modified(time)
+            .expect("set modified time");
+    }
+
+    /// Fixtures are dated 2099 but written now, which would make every one
+    /// look unmodified since the target date. This stamps them as written on
+    /// that date, except files a test deliberately marked as old.
+    fn stamp_as_written_on_target_date(dir: &std::path::Path) {
+        let year_2000 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(YEAR_2000_SECS);
+        let target = parser::local_date_to_utc_window(date()).expect("window");
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stamp_as_written_on_target_date(&path);
+            } else if entry.metadata().and_then(|meta| meta.modified()).ok() != Some(year_2000) {
+                // One day past the window covers tests that target 2099-01-02.
+                set_modified(&path, (target.end_utc.timestamp() + 86_400) as u64);
+            }
+        }
+    }
+
     fn collect(roots: Vec<PathBuf>) -> SourceCollection {
+        for root in &roots {
+            stamp_as_written_on_target_date(root);
+        }
         CodexAdapter::with_roots(roots)
             .collect(&CollectContext {
                 date: date(),
@@ -766,6 +806,98 @@ mod tests {
         );
         assert_eq!(collection.fingerprint.entry_count, 3);
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Rewinds the file's modification time to long before the target date.
+    fn mark_unmodified_since_2000(file: &std::path::Path) {
+        set_modified(file, YEAR_2000_SECS);
+    }
+
+    fn compress_rollout(file: &std::path::Path) -> PathBuf {
+        let compressed = PathBuf::from(format!("{}.zst", file.display()));
+        let bytes = zstd::encode_all(std::fs::File::open(file).expect("rollout"), 0)
+            .expect("compress rollout");
+        std::fs::write(&compressed, bytes).expect("write zst");
+        std::fs::remove_file(file).expect("remove plain rollout");
+        compressed
+    }
+
+    #[test]
+    fn test_collect_reads_compressed_rollout() {
+        let base = unique_temp_dir("rwd_test_sources_codex_zst");
+        let day_dir = base.join("2099/01/01");
+        std::fs::create_dir_all(&day_dir).unwrap();
+        let plain = day_dir.join("rollout-compressed.jsonl");
+        write_codex_rollout(&plain, "codex-zst", "/p", "");
+        compress_rollout(&plain);
+
+        let collection = collect(vec![base.clone()]);
+        std::fs::remove_dir_all(base).unwrap();
+
+        assert_eq!(collection.sessions.len(), 1);
+        assert_eq!(collection.sessions[0].task.session_id, "codex-zst");
+        assert!(collection.sessions[0].task.prompt_text.contains("hello"));
+    }
+
+    #[test]
+    fn test_collect_skips_body_of_rollout_unmodified_since_target_date() {
+        let base = unique_temp_dir("rwd_test_sources_codex_unmodified");
+        let day_dir = base.join("2099/01/01");
+        std::fs::create_dir_all(&day_dir).unwrap();
+        let stale = day_dir.join("rollout-stale.jsonl");
+        write_codex_rollout(&stale, "codex-stale", "/p", "");
+        // Cannot happen with real logs; it shows the body was never opened.
+        mark_unmodified_since_2000(&stale);
+
+        let collection = collect(vec![base.clone()]);
+        std::fs::remove_dir_all(base).unwrap();
+
+        assert!(collection.sessions.is_empty());
+    }
+
+    #[test]
+    fn test_today_subagent_resolves_through_a_compressed_parent_unmodified_since_target_date() {
+        let base = unique_temp_dir("rwd_old_compressed_parent_chain");
+        let old = base.join("2025/12/31");
+        let current = base.join("2099/01/01");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&current).unwrap();
+        write_codex_rollout(&old.join("rollout-main.jsonl"), "main", "/p", "");
+        let inactive = old.join("rollout-middle.jsonl");
+        write_codex_rollout(
+            &inactive,
+            "middle",
+            "/p",
+            r#", "source":{"subagent":{"thread_spawn":{"parent_thread_id":"main","agent_path":"/middle"}}}"#,
+        );
+        let log = std::fs::read_to_string(&inactive)
+            .unwrap()
+            .replace("2099-01-01", "2098-12-30");
+        std::fs::write(&inactive, log).unwrap();
+        mark_unmodified_since_2000(&compress_rollout(&inactive));
+        let leaf = current.join("rollout-leaf.jsonl");
+        write_codex_rollout(
+            &leaf,
+            "leaf",
+            "/p",
+            r#", "source":{"subagent":{"thread_spawn":{"parent_thread_id":"middle","agent_path":"/leaf"}}}"#,
+        );
+        let log = std::fs::read_to_string(&leaf)
+            .unwrap()
+            .replace("done", "LEAF_RESULT");
+        std::fs::write(&leaf, log).unwrap();
+
+        let collection = collect(vec![base.clone()]);
+        std::fs::remove_dir_all(base).unwrap();
+
+        assert_eq!(collection.sessions.len(), 1);
+        assert_eq!(collection.excluded, vec![(EXCLUDED_SUBAGENT, 1)]);
+        assert!(
+            collection.sessions[0]
+                .task
+                .prompt_text
+                .contains("LEAF_RESULT")
+        );
     }
 
     fn write_codex_rollout(file: &std::path::Path, session_id: &str, cwd: &str, extra_meta: &str) {
@@ -1252,6 +1384,7 @@ mod tests {
         )
         .expect("write rollout");
 
+        stamp_as_written_on_target_date(&base);
         let collection = CodexAdapter::with_roots(vec![base.clone()])
             .collect(&CollectContext {
                 date: target,

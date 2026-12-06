@@ -28,6 +28,7 @@ futures = "0.3"
 ring = "0.17"
 tempfile = "3"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+zstd = { version = "0.14.5", default-features = false }
 
 [dev-dependencies]
 chrono-tz = "0.10"
