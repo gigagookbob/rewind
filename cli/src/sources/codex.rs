@@ -909,7 +909,10 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
 
         assert_eq!(collection.sessions.len(), 1);
-        assert_eq!(collection.excluded, vec![(EXCLUDED_SUBAGENT, 1)]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_SUBAGENT, 1), (EXCLUDED_AUTOMATED, 0)]
+        );
         assert!(
             collection.sessions[0]
                 .task
@@ -1043,6 +1046,7 @@ mod tests {
     fn test_collect_includes_exec_sessions_with_flag() {
         let base = unique_temp_dir("rwd_test_sources_codex_exec_included");
         write_exec_and_interactive(&base.join("2099/01/01"));
+        stamp_as_written_on_target_date(&base);
 
         let collection = CodexAdapter::with_roots(vec![base.clone()])
             .collect(&CollectContext {
