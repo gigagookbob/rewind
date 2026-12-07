@@ -1,12 +1,14 @@
 //! Antigravity adapter: reads agy CLI, Antigravity app, and Antigravity IDE
 //! conversations from `<brain>/<conversation id>/.system_generated/logs/transcript_full.jsonl`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 
+use super::subagent::{self, SubagentRun};
 use super::{CollectContext, CollectedSession, SourceAdapter, SourceCollection, SourceFingerprint};
+use crate::analyzer::prompt::TimedLine;
 use crate::analyzer::{self, compaction::compact_log_like};
 use crate::config::{self, AntigravityInputConfig};
 use crate::messages::verbose;
@@ -15,6 +17,14 @@ use crate::parser::{self, roots};
 
 /// Exclusion reason for non-interactive `agy -p` runs.
 pub const EXCLUDED_PRINT_MODE: &str = "print-mode";
+
+/// Exclusion reason for conversations spawned by another conversation.
+pub const EXCLUDED_SUBAGENT: &str = "subagent";
+/// Name used when a subagent record has neither `role` nor `typeName`.
+const SUBAGENT_NAME_DEFAULT: &str = "subagent";
+/// Steps followed up parent links. Local records are one level deep; the cap
+/// only guards against cycles.
+const MAX_SUBAGENT_CHAIN: usize = 8;
 
 /// agy's data folder under `~/.gemini`. Only conversations under it get the
 /// `agy -p` rule.
@@ -316,6 +326,113 @@ fn resolve_conversation_project(
     analyzer::retrospective::Project::from_directories(normalized.iter().map(String::as_str))
 }
 
+/// One "parent spawned child" record.
+#[derive(Debug)]
+struct SubagentLink {
+    parent: String,
+    child: String,
+    /// The role the parent gave it, else its agent kind.
+    name: String,
+}
+
+/// Reads the subagent records of every conversation folder under `roots`.
+/// Folders are not filtered by modification time: a child must be recognized
+/// even when its parent was not written on the target date.
+fn load_subagent_links(roots: &[PathBuf]) -> Vec<SubagentLink> {
+    let mut links = Vec::new();
+    let mut seen_children = HashSet::new();
+    for root in roots {
+        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let parent = entry.file_name().to_string_lossy().into_owned();
+            for record in antigravity::read_subagent_records(&entry.path()) {
+                if !seen_children.insert(record.conversation_id.clone()) {
+                    continue;
+                }
+                let descriptor = record.subagent_descriptor;
+                let name = [descriptor.role, descriptor.type_name]
+                    .into_iter()
+                    .flatten()
+                    .map(|name| name.trim().to_string())
+                    .find(|name| !name.is_empty())
+                    .unwrap_or_else(|| SUBAGENT_NAME_DEFAULT.to_string());
+                links.push(SubagentLink {
+                    parent: parent.clone(),
+                    child: record.conversation_id,
+                    name,
+                });
+            }
+        }
+    }
+    links
+}
+
+/// Messages `sender` delivered to `recipient`, oldest first. The same
+/// conversation can sit under two roots, so repeats of a message id are
+/// dropped.
+fn messages_between(
+    roots: &[PathBuf],
+    recipient: &str,
+    sender: &str,
+) -> Vec<antigravity::AgentMessage> {
+    let mut seen = HashSet::new();
+    let mut messages: Vec<_> = roots
+        .iter()
+        .flat_map(|root| antigravity::read_agent_messages(&root.join(recipient)))
+        .filter(|message| message.sender == sender && seen.insert(message.id.clone()))
+        .collect();
+    messages.sort_by_key(|message| message.timestamp);
+    messages
+}
+
+/// Turns the messages between a parent and its subagent into runs. Each
+/// report is one run, paired with the task sent before it; a report with no
+/// new task (the subagent reported twice) has an empty task, and a task that
+/// got no report has an empty result.
+fn subagent_runs(roots: &[PathBuf], link: &SubagentLink) -> Vec<SubagentRun> {
+    let tasks = messages_between(roots, &link.child, &link.parent);
+    let reports = messages_between(roots, &link.parent, &link.child);
+    let mut events: Vec<(bool, antigravity::AgentMessage)> = tasks
+        .into_iter()
+        .map(|task| (false, task))
+        .chain(reports.into_iter().map(|report| (true, report)))
+        .collect();
+    // Stable sort: a task stamped the same instant as a report stays first.
+    events.sort_by_key(|(_, message)| message.timestamp);
+
+    let run = |task: String, result: String, at| SubagentRun {
+        name: link.name.clone(),
+        task,
+        result,
+        at,
+    };
+    let mut runs = Vec::new();
+    let mut waiting: Option<antigravity::AgentMessage> = None;
+    for (is_report, message) in events {
+        if is_report {
+            let task = waiting.take().map(|task| task.content).unwrap_or_default();
+            runs.push(run(task, message.content, message.timestamp));
+        } else if let Some(unanswered) = waiting.replace(message) {
+            runs.push(run(unanswered.content, String::new(), unanswered.timestamp));
+        }
+    }
+    if let Some(unanswered) = waiting {
+        runs.push(run(unanswered.content, String::new(), unanswered.timestamp));
+    }
+    runs
+}
+
+/// Follows parent links up to the conversation that is not itself a subagent.
+fn top_level_parent(parent: &str, parent_of: &HashMap<String, String>) -> String {
+    let mut current = parent;
+    for _ in 0..MAX_SUBAGENT_CHAIN {
+        match parent_of.get(current) {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    current.to_string()
+}
+
 fn is_conversation_step(step: &TranscriptStep) -> bool {
     step.step_type == STEP_USER_INPUT || step.step_type == STEP_PLANNER_RESPONSE
 }
@@ -357,6 +474,27 @@ fn conversation_messages(steps: &[&TranscriptStep]) -> Vec<(String, String)> {
     messages
 }
 
+/// `conversation_messages` with subagent lines spliced in by time. Each entry
+/// also says which step (position in `steps`) it opens: `Some` for the first
+/// message of a step, `None` for its later messages and for spliced lines.
+fn spliced_messages(
+    steps: &[&TranscriptStep],
+    lines: &[TimedLine],
+) -> Vec<(Option<usize>, (String, String))> {
+    let timed = steps.iter().enumerate().flat_map(|(position, step)| {
+        conversation_messages(&[step])
+            .into_iter()
+            .enumerate()
+            .map(move |(nth, message)| {
+                let opens_step = (nth == 0).then_some(position);
+                (step.created_at, (opens_step, message))
+            })
+    });
+    analyzer::prompt::splice_timed_items(timed, lines, |line| {
+        (None, (line.role.to_string(), line.text.clone()))
+    })
+}
+
 fn build_prompt(session_id: &str, messages: &[(String, String)]) -> String {
     let mut output = format!("[Session: {session_id}]\n");
     for (role, text) in messages {
@@ -365,14 +503,17 @@ fn build_prompt(session_id: &str, messages: &[(String, String)]) -> String {
     output
 }
 
-fn evidence_sources(steps: &[&TranscriptStep]) -> Vec<analyzer::evidence::SourceMessage> {
-    let mut next_index = 1;
-    steps
-        .iter()
-        .filter_map(|step| {
-            let messages = conversation_messages(&[step]);
-            let message_index = next_index;
-            next_index += messages.len();
+/// Evidence for the steps' own text. `lines` must be the lines spliced into
+/// the session's messages, so `message_index` counts them too.
+fn evidence_sources(
+    steps: &[&TranscriptStep],
+    lines: &[TimedLine],
+) -> Vec<analyzer::evidence::SourceMessage> {
+    spliced_messages(steps, lines)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, (opens_step, (role, rendered_text)))| {
+            let step = steps[opens_step?];
             let location = step.source_location.as_ref()?;
             let text = match step.step_type.as_str() {
                 STEP_USER_INPUT => antigravity::extract_user_request(step.content.as_deref()?),
@@ -382,14 +523,13 @@ fn evidence_sources(steps: &[&TranscriptStep]) -> Vec<analyzer::evidence::Source
             if text.is_empty() {
                 return None;
             }
-            let (role, rendered_text) = messages.first()?;
             Some(analyzer::evidence::SourceMessage {
                 timestamp: step.created_at,
                 is_reference: false,
-                message_index,
-                role: role.clone(),
+                message_index: index + 1,
+                role,
                 text: text.into(),
-                rendered_text: rendered_text.clone(),
+                rendered_text,
                 location: location.clone(),
             })
         })
@@ -440,7 +580,27 @@ impl SourceAdapter for AntigravityAdapter {
         let is_wsl = cfg!(target_os = "linux") && roots::is_wsl_environment();
         let mut summary_cache = SummaryDbCache::new();
 
+        let links = load_subagent_links(&roots);
+        let parent_of: HashMap<String, String> = links
+            .iter()
+            .map(|link| (link.child.clone(), link.parent.clone()))
+            .collect();
+        // Runs go to the top-level conversation, the only one kept as a session.
+        let mut runs_by_parent: HashMap<String, Vec<SubagentRun>> = HashMap::new();
+        for link in &links {
+            if conversations.contains_key(&link.child) || conversations.contains_key(&link.parent) {
+                runs_by_parent
+                    .entry(top_level_parent(&link.parent, &parent_of))
+                    .or_default()
+                    .extend(subagent_runs(&roots, link));
+            }
+        }
+        for runs in runs_by_parent.values_mut() {
+            *runs = subagent::keep_target_date(std::mem::take(runs), ctx.date);
+        }
+
         let mut print_mode = 0;
+        let mut subagents_today = 0;
         let mut entry_count = 0;
         let mut sessions = Vec::new();
         for (id, conversation) in &conversations {
@@ -455,11 +615,23 @@ impl SourceAdapter for AntigravityAdapter {
             if day_steps.is_empty() {
                 continue;
             }
+            // A subagent's work reaches the journal through its parent.
+            if parent_of.contains_key(id) {
+                subagents_today += 1;
+                continue;
+            }
             if !settings.include_print_mode && is_print_mode(id, conversation, &histories) {
                 print_mode += 1;
                 continue;
             }
-            let messages = conversation_messages(&day_steps);
+            let lines = runs_by_parent
+                .get(id)
+                .map(|runs| subagent::subagent_lines(runs))
+                .unwrap_or_default();
+            let messages: Vec<(String, String)> = spliced_messages(&day_steps, &lines)
+                .into_iter()
+                .map(|(_, message)| message)
+                .collect();
             if messages.is_empty() {
                 continue;
             }
@@ -485,7 +657,7 @@ impl SourceAdapter for AntigravityAdapter {
             sessions.push(CollectedSession {
                 task: analyzer::SessionTask {
                     project,
-                    evidence_sources: evidence_sources(&day_steps),
+                    evidence_sources: evidence_sources(&day_steps, &lines),
                     source: Self::ID,
                     session_id: id.clone(),
                     estimated_tokens: analyzer::prompt::estimate_prompt_tokens(&prompt_text)
@@ -505,18 +677,23 @@ impl SourceAdapter for AntigravityAdapter {
                     .collect();
                 analyzer::context::prepend_reference(
                     &mut session.task,
-                    evidence_sources(&history),
+                    evidence_sources(&history, &[]),
                     window,
                 );
             }
         }
         sessions.sort_by_key(|session| session.first_activity);
 
-        let mut verbose_lines = vec![verbose::antigravity_scan(
-            stats.found,
-            stats.unmodified,
-            stats.read,
-        )];
+        let total_runs: usize = runs_by_parent.values().map(Vec::len).sum();
+        let attached: usize = sessions
+            .iter()
+            .filter_map(|session| runs_by_parent.get(&session.task.session_id))
+            .map(Vec::len)
+            .sum();
+        let mut verbose_lines = vec![
+            verbose::antigravity_scan(stats.found, stats.unmodified, stats.read),
+            verbose::subagents(self.display_name(), attached, total_runs - attached),
+        ];
         verbose_lines.extend(stats.unreadable);
 
         Ok(SourceCollection {
@@ -527,7 +704,10 @@ impl SourceAdapter for AntigravityAdapter {
                 entry_count,
             },
             sessions,
-            excluded: vec![(EXCLUDED_PRINT_MODE, print_mode)],
+            excluded: vec![
+                (EXCLUDED_PRINT_MODE, print_mode),
+                (EXCLUDED_SUBAGENT, subagents_today),
+            ],
             verbose_lines,
         })
     }
@@ -967,7 +1147,10 @@ mod tests {
         let collection = collect(vec![layout.agy()]);
 
         assert!(collection.sessions.is_empty());
-        assert_eq!(collection.excluded, vec![(EXCLUDED_PRINT_MODE, 0)]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_PRINT_MODE, 0), (EXCLUDED_SUBAGENT, 0)]
+        );
         assert_eq!(collection.fingerprint, SourceFingerprint::default());
     }
 
@@ -985,7 +1168,10 @@ mod tests {
         let collection = collect(vec![layout.agy()]);
 
         assert_eq!(session_ids(&collection), vec![CONV_B, CONV_C]);
-        assert_eq!(collection.excluded, vec![(EXCLUDED_PRINT_MODE, 1)]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_PRINT_MODE, 1), (EXCLUDED_SUBAGENT, 0)]
+        );
         assert_eq!(collection.fingerprint.session_count, 2);
         for session in &collection.sessions {
             assert!(!session.task.prompt_text.contains("HISTORY_DISPLAY_MARKER"));
@@ -1002,7 +1188,10 @@ mod tests {
         let collection = collect_with(vec![layout.agy()], Some(&config));
 
         assert_eq!(session_ids(&collection), vec![CONV_A]);
-        assert_eq!(collection.excluded, vec![(EXCLUDED_PRINT_MODE, 0)]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_PRINT_MODE, 0), (EXCLUDED_SUBAGENT, 0)]
+        );
     }
 
     #[test]
@@ -1013,7 +1202,10 @@ mod tests {
         let collection = collect(vec![layout.agy()]);
 
         assert_eq!(session_ids(&collection), vec![CONV_A]);
-        assert_eq!(collection.excluded, vec![(EXCLUDED_PRINT_MODE, 0)]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_PRINT_MODE, 0), (EXCLUDED_SUBAGENT, 0)]
+        );
         let history = layout.base.join(AGY_DATA_DIR).join(AGY_HISTORY_FILE);
         assert!(
             collection
@@ -1032,7 +1224,10 @@ mod tests {
         let collection = collect(vec![layout.agy(), layout.app(), layout.ide()]);
 
         assert_eq!(session_ids(&collection), vec![CONV_A, CONV_B]);
-        assert_eq!(collection.excluded, vec![(EXCLUDED_PRINT_MODE, 0)]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_PRINT_MODE, 0), (EXCLUDED_SUBAGENT, 0)]
+        );
         assert_eq!(collection.roots, vec![layout.app(), layout.ide()]);
     }
 
@@ -1046,7 +1241,10 @@ mod tests {
         let collection = collect(vec![layout.agy(), layout.app()]);
 
         assert_eq!(session_ids(&collection), vec![CONV_A]);
-        assert_eq!(collection.excluded, vec![(EXCLUDED_PRINT_MODE, 0)]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_PRINT_MODE, 0), (EXCLUDED_SUBAGENT, 0)]
+        );
     }
 
     #[test]
@@ -1122,6 +1320,180 @@ mod tests {
                 .verbose_lines
                 .iter()
                 .any(|line| line.starts_with(&prefix))
+        );
+    }
+
+    fn system_dir(brain: &Path, id: &str) -> PathBuf {
+        brain.join(id).join(".system_generated")
+    }
+
+    /// Records in the parent's folder that `child` is its subagent.
+    fn write_subagent(brain: &Path, parent: &str, child: &str, role: &str) {
+        let dir = system_dir(brain, parent).join("subagents");
+        std::fs::create_dir_all(&dir).expect("subagents dir");
+        let record = json!({
+            "conversationId": child,
+            "subagentDescriptor": {"typeName": "image-generator", "role": role},
+            "state": "SUBAGENT_STATE_ALIVE",
+            "spawnStepIndex": 1,
+        });
+        std::fs::write(dir.join(format!("{child}.json")), record.to_string()).expect("record");
+    }
+
+    /// Writes one message into the recipient's folder, as Antigravity does.
+    fn write_message(brain: &Path, recipient: &str, sender: &str, ts: &str, content: &str) {
+        let dir = system_dir(brain, recipient).join("messages");
+        std::fs::create_dir_all(&dir).expect("messages dir");
+        let id = format!("{sender}-{}", ts.replace(':', "-"));
+        let message = json!({
+            "id": id,
+            "recipient": recipient,
+            "sender": sender,
+            "timestamp": ts,
+            "content": content,
+        });
+        std::fs::write(dir.join(format!("{id}.json")), message.to_string()).expect("message");
+        // Antigravity keeps this id map next to the messages; it is not one.
+        std::fs::write(dir.join("read.json"), json!({id: true}).to_string()).expect("read map");
+    }
+
+    /// Parent `CONV_A` asks, spawns `CONV_B`, and answers after the result.
+    fn write_parent_and_child(brain: &Path) {
+        write_transcript(
+            brain,
+            CONV_A,
+            &[
+                user_input(0, &local_ts(15, 10, 0), "make covers"),
+                planner(
+                    1,
+                    &local_ts(15, 10, 1),
+                    "",
+                    "spawning",
+                    &["invoke_subagent"],
+                ),
+                planner(2, &local_ts(15, 10, 20), "", "all done", &[]),
+            ],
+        );
+        write_transcript(
+            brain,
+            CONV_B,
+            &[planner(
+                0,
+                &local_ts(15, 10, 3),
+                "",
+                "CHILD_INTERNAL",
+                &["generate_image"],
+            )],
+        );
+        write_subagent(brain, CONV_A, CONV_B, "Cover Maker");
+    }
+
+    #[test]
+    fn test_collect_folds_subagent_conversation_into_parent_session() {
+        let layout = Layout::new("rwd_test_sources_antigravity_subagent");
+        write_parent_and_child(&layout.app());
+        write_message(
+            &layout.app(),
+            CONV_B,
+            CONV_A,
+            &local_ts(15, 10, 2),
+            "TASK_MARKER",
+        );
+        write_message(
+            &layout.app(),
+            CONV_A,
+            CONV_B,
+            &local_ts(15, 10, 5),
+            "RESULT_MARKER",
+        );
+
+        let collection = collect(vec![layout.app()]);
+
+        assert_eq!(session_ids(&collection), vec![CONV_A]);
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_PRINT_MODE, 0), (EXCLUDED_SUBAGENT, 1)]
+        );
+        assert!(
+            collection
+                .verbose_lines
+                .contains(&verbose::subagents("Antigravity", 1, 0))
+        );
+        let task = &collection.sessions[0].task;
+        let prompt = &task.prompt_text;
+        assert!(!prompt.contains("CHILD_INTERNAL"), "{prompt}");
+        let position = |needle: &str| {
+            prompt
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {prompt}"))
+        };
+        let task_line = position("[SUBAGENT] Cover Maker: TASK_MARKER");
+        let result_line = position("[SUBAGENT_RESULT] RESULT_MARKER");
+        assert!(position("spawning") < task_line);
+        assert!(task_line < result_line);
+        assert!(result_line < position("all done"));
+        // Evidence still points at the message it was taken from.
+        for source in task.evidence_sources.iter().filter(|s| !s.is_reference) {
+            assert_eq!(
+                task.messages[source.message_index - 1].1,
+                source.rendered_text
+            );
+        }
+    }
+
+    #[test]
+    fn test_collect_pairs_each_subagent_result_with_the_task_before_it() {
+        let layout = Layout::new("rwd_test_sources_antigravity_subagent_rounds");
+        write_parent_and_child(&layout.app());
+        let app = layout.app();
+        write_message(&app, CONV_B, CONV_A, &local_ts(15, 10, 2), "TASK_ONE");
+        write_message(&app, CONV_A, CONV_B, &local_ts(15, 10, 5), "RESULT_ONE");
+        write_message(&app, CONV_B, CONV_A, &local_ts(15, 10, 6), "TASK_TWO");
+        write_message(&app, CONV_A, CONV_B, &local_ts(15, 10, 8), "RESULT_TWO");
+        // A second report for the same task carries no task text.
+        write_message(&app, CONV_A, CONV_B, &local_ts(15, 10, 9), "RESULT_AGAIN");
+
+        let collection = collect(vec![layout.app()]);
+
+        let prompt = &collection.sessions[0].task.prompt_text;
+        for expected in [
+            "[SUBAGENT] Cover Maker: TASK_ONE\n[SUBAGENT_RESULT] RESULT_ONE\n",
+            "[SUBAGENT] Cover Maker: TASK_TWO\n[SUBAGENT_RESULT] RESULT_TWO\n",
+            "[SUBAGENT] Cover Maker\n[SUBAGENT_RESULT] RESULT_AGAIN\n",
+        ] {
+            assert!(prompt.contains(expected), "{expected:?} in {prompt}");
+        }
+        assert!(
+            collection
+                .verbose_lines
+                .contains(&verbose::subagents("Antigravity", 3, 0))
+        );
+    }
+
+    #[test]
+    fn test_collect_counts_subagent_without_parent_session_as_not_attached() {
+        let layout = Layout::new("rwd_test_sources_antigravity_subagent_orphan");
+        let app = layout.app();
+        write_transcript(
+            &app,
+            CONV_B,
+            &[planner(0, &local_ts(15, 10, 3), "", "CHILD_INTERNAL", &[])],
+        );
+        // The parent has no transcript, only the record and the report.
+        write_subagent(&app, CONV_A, CONV_B, "Cover Maker");
+        write_message(&app, CONV_A, CONV_B, &local_ts(15, 10, 5), "RESULT_MARKER");
+
+        let collection = collect(vec![layout.app()]);
+
+        assert!(collection.sessions.is_empty());
+        assert_eq!(
+            collection.excluded,
+            vec![(EXCLUDED_PRINT_MODE, 0), (EXCLUDED_SUBAGENT, 1)]
+        );
+        assert!(
+            collection
+                .verbose_lines
+                .contains(&verbose::subagents("Antigravity", 0, 1))
         );
     }
 

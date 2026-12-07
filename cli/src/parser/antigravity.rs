@@ -123,6 +123,80 @@ pub fn parse_transcript_file(path: &Path) -> Result<Vec<TranscriptStep>, super::
     Ok(steps)
 }
 
+/// Folder inside a conversation folder that holds what Antigravity generates.
+const SYSTEM_DIR: &str = ".system_generated";
+const SUBAGENTS_DIR: &str = "subagents";
+const MESSAGES_DIR: &str = "messages";
+
+/// `<parent>/.system_generated/subagents/<id>.json`: one subagent the parent
+/// conversation spawned. Verified on 5 local records.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentRecord {
+    /// The subagent's own conversation id; it has a folder of its own.
+    pub conversation_id: String,
+    #[serde(default)]
+    pub subagent_descriptor: SubagentDescriptor,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubagentDescriptor {
+    /// Agent kind, e.g. `image-generator`.
+    pub type_name: Option<String>,
+    /// What the parent called it, e.g. "cover image generator".
+    pub role: Option<String>,
+}
+
+/// `<recipient>/.system_generated/messages/<id>.json`: a message delivered to
+/// the conversation that owns the folder. A parent's task arrives in the
+/// subagent's folder and the subagent's report in the parent's.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AgentMessage {
+    pub id: String,
+    /// A conversation id, or `system` for notices.
+    pub sender: String,
+    pub timestamp: DateTime<Utc>,
+    pub content: String,
+}
+
+/// JSON file contents of one generated folder, in file name order. A missing
+/// folder and unreadable files give nothing: most conversations have neither
+/// subagents nor messages.
+fn read_generated_json(conversation_dir: &Path, folder: &str) -> Vec<String> {
+    let dir = conversation_dir.join(SYSTEM_DIR).join(folder);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    paths.sort();
+    paths
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .collect()
+}
+
+/// Subagents spawned by the conversation in `conversation_dir`.
+pub fn read_subagent_records(conversation_dir: &Path) -> Vec<SubagentRecord> {
+    read_generated_json(conversation_dir, SUBAGENTS_DIR)
+        .iter()
+        .filter_map(|text| serde_json::from_str(text).ok())
+        .collect()
+}
+
+/// Messages delivered to the conversation in `conversation_dir`. Files of
+/// another shape in the folder (`read.json` is an id map) are skipped.
+pub fn read_agent_messages(conversation_dir: &Path) -> Vec<AgentMessage> {
+    read_generated_json(conversation_dir, MESSAGES_DIR)
+        .iter()
+        .filter_map(|text| serde_json::from_str(text).ok())
+        .collect()
+}
+
 /// Returns the text inside `<USER_REQUEST>`, or the whole content when the
 /// tag is missing.
 pub fn extract_user_request(content: &str) -> &str {

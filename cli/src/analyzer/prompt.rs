@@ -36,7 +36,7 @@ fn splice_timed_lines(
 }
 
 // Speech and location lists must use the same ordering for injected lines.
-pub(super) fn splice_timed_items<T>(
+pub(crate) fn splice_timed_items<T>(
     messages: impl IntoIterator<Item = (Option<DateTime<Utc>>, T)>,
     lines: &[TimedLine],
     from_line: impl Fn(&TimedLine) -> T,
