@@ -218,6 +218,12 @@ fn optional_non_empty_string(value: &serde_json::Value) -> Option<String> {
 /// whose `recipient` is their own `agent_path`.
 const PAYLOAD_AGENT_MESSAGE: &str = "agent_message";
 
+/// `response_item` payload types that record a tool call; both carry the
+/// tool in `name`. Verified locally: since October 2026 the `exec` tool is
+/// logged as `custom_tool_call` (6,694 lines) next to 3,269 `function_call`
+/// lines for the other tools.
+const TOOL_CALL_PAYLOAD_TYPES: [&str; 2] = ["function_call", "custom_tool_call"];
+
 /// `session_meta` fields sent as the `[META]` line: where the session ran.
 /// Verified on 141 local `session_meta` lines: the rest is Codex's own
 /// `base_instructions` (~21,500 chars each), account and window ids,
@@ -395,7 +401,11 @@ impl CodexEntry {
                     text: extract_input_text_blocks(payload),
                 }
             }
-            "response_item" if payload["type"].as_str() == Some("function_call") => {
+            "response_item"
+                if payload["type"]
+                    .as_str()
+                    .is_some_and(|kind| TOOL_CALL_PAYLOAD_TYPES.contains(&kind)) =>
+            {
                 let name = payload["name"].as_str().unwrap_or_default().to_string();
                 let text = join_unique_lines(&[name.clone(), payload_text.clone()]);
                 CodexEntry::FunctionCall {
@@ -1337,6 +1347,17 @@ mod tests {
         } else {
             panic!("Expected AssistantMessage variant");
         }
+    }
+
+    #[test]
+    fn test_parse_custom_tool_call_as_function_call() {
+        let json = r#"{"timestamp":"2026-11-01T09:00:00Z","type":"response_item","payload":{"type":"custom_tool_call","id":"ctc_1","status":"completed","call_id":"call_1","name":"exec","input":"const r = await tools.exec_command({cmd:\"ls\"});"}}"#;
+        let raw: CodexRawEntry = serde_json::from_str(json).expect("raw entry");
+
+        let CodexEntry::FunctionCall { name, .. } = CodexEntry::from_raw(raw) else {
+            panic!("custom_tool_call should parse as FunctionCall")
+        };
+        assert_eq!(name, "exec");
     }
 
     #[test]
