@@ -1,5 +1,6 @@
 //! Codex adapter: reads `<root>/YYYY/MM/DD/rollout-*.jsonl` session logs,
-//! including the `.jsonl.zst` form Codex compresses finished rollouts into.
+//! including the `.jsonl.zst` form Codex compresses finished rollouts into
+//! and archived sessions in `<root>/../archived_sessions/`.
 //! Subagent rollouts are not sessions; their task and result are spliced
 //! into the interactive parent's prompt.
 
@@ -76,9 +77,12 @@ impl SourceAdapter for CodexAdapter {
 
         let mut merged_entries: HashMap<SessionMergeKey, Vec<CodexEntry>> = HashMap::new();
         for root in &roots {
-            let Ok(session_files) = codex::list_session_files_for_local_date(root, ctx.date) else {
+            let Ok(mut session_files) = codex::list_session_files_for_local_date(root, ctx.date)
+            else {
                 continue;
             };
+            // Archiving a session moves its rollout out of the date folders.
+            session_files.extend(codex::list_archived_session_files(root));
 
             for file in session_files {
                 // A rollout last written before the target date holds no
@@ -838,6 +842,40 @@ mod tests {
         std::fs::write(&compressed, bytes).expect("write zst");
         std::fs::remove_file(file).expect("remove plain rollout");
         compressed
+    }
+
+    #[test]
+    fn test_collect_reads_archived_rollout_once() {
+        let base = unique_temp_dir("rwd_test_sources_codex_archived");
+        let sessions = base.join("sessions");
+        let day_dir = sessions.join("2099/01/01");
+        let archived = base.join("archived_sessions");
+        std::fs::create_dir_all(&day_dir).unwrap();
+        std::fs::create_dir_all(&archived).unwrap();
+        write_codex_rollout(
+            &archived.join("rollout-archived.jsonl"),
+            "codex-archived",
+            "/p",
+            "",
+        );
+        // The same session left in both places must not be counted twice.
+        write_codex_rollout(&day_dir.join("rollout-both.jsonl"), "codex-both", "/p", "");
+        write_codex_rollout(&archived.join("rollout-both.jsonl"), "codex-both", "/p", "");
+        // `collect` only stamps files under the root; the archive sits beside it.
+        stamp_as_written_on_target_date(&base);
+
+        let collection = collect(vec![sessions]);
+        std::fs::remove_dir_all(base).unwrap();
+
+        let mut ids: Vec<&str> = collection
+            .sessions
+            .iter()
+            .map(|session| session.task.session_id.as_str())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["codex-archived", "codex-both"]);
+        // Three entries per session; a doubled session would add three more.
+        assert_eq!(collection.fingerprint.entry_count, 6);
     }
 
     #[test]

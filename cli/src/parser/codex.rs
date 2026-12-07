@@ -553,6 +553,39 @@ pub fn list_session_files_for_date(
     Ok(files)
 }
 
+/// Folder name of a Codex sessions root (`<codex home>/sessions`).
+const SESSIONS_DIR: &str = "sessions";
+/// Folder next to `sessions/` holding rollouts of archived sessions.
+/// Verified locally: 10 rollouts, flat (no date folders), none of them also
+/// present under `sessions/`.
+const ARCHIVED_SESSIONS_DIR: &str = "archived_sessions";
+
+/// Lists rollouts in the archive folder beside `sessions_dir`, sorted by
+/// name. A root not named `sessions` (a custom config root) has no known
+/// archive folder, and a missing folder gives nothing. Callers check actual
+/// activity, as with rollouts from date folders.
+pub fn list_archived_session_files(sessions_dir: &Path) -> Vec<PathBuf> {
+    if sessions_dir
+        .file_name()
+        .is_none_or(|name| name != SESSIONS_DIR)
+    {
+        return Vec::new();
+    }
+    let Some(codex_home) = sessions_dir.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(codex_home.join(ARCHIVED_SESSIONS_DIR)) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && is_rollout_file(path))
+        .collect();
+    files.sort();
+    files
+}
+
 const ROLLOUT_SUFFIX: &str = ".jsonl";
 /// Codex compresses rollouts it is done writing to `<name>.jsonl.zst`.
 /// Verified locally: 1,089 of 1,091 rollouts are stored this way.
@@ -1040,6 +1073,35 @@ mod tests {
                 day.join("rollout-c.jsonl"),
             ]
         );
+    }
+
+    #[test]
+    fn test_list_archived_session_files_reads_folder_next_to_sessions() {
+        let base =
+            std::env::temp_dir().join(format!("rwd_archived_listing_{}", std::process::id()));
+        let sessions = base.join("sessions");
+        let archived = base.join("archived_sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&archived).unwrap();
+        for name in ["rollout-b.jsonl.zst", "rollout-a.jsonl", "notes.txt"] {
+            std::fs::write(archived.join(name), "").unwrap();
+        }
+        // A root with another name has no known archive folder beside it.
+        let custom = base.join("custom-root");
+        std::fs::create_dir_all(&custom).unwrap();
+
+        let files = list_archived_session_files(&sessions);
+        let from_custom = list_archived_session_files(&custom);
+        std::fs::remove_dir_all(&base).unwrap();
+
+        assert_eq!(
+            files,
+            vec![
+                archived.join("rollout-a.jsonl"),
+                archived.join("rollout-b.jsonl.zst"),
+            ]
+        );
+        assert!(from_custom.is_empty());
     }
 
     #[test]
