@@ -20,12 +20,14 @@ Examples:
   rwd init                          Set up provider credentials and output path
   rwd config                        Interactive settings menu
   rwd config output-path ~/vault    Set Obsidian vault path
-  rwd config provider openai        Switch LLM provider
+  rwd config provider openai        Switch LLM provider (anthropic/openai/google)
   rwd config claude-include-automated true  Include automated Claude sessions by default
   rwd config api-key sk-...         Set API key for current provider
   rwd config openai-api-key sk-...  Set OpenAI API key
   rwd config anthropic-api-key ...  Set Anthropic API key
   rwd config anthropic-workspace-id wrkspc_...  Set workspace for organization-scoped keys
+  rwd config google-api-key AIza... Set Google AI Studio API key
+  rwd config google-model gemini-2.5-flash  Set Google model (required for google)
   rwd auth status                   Show provider auth status
   rwd reset --dry-run               Preview files that reset will remove
   rwd reset --yes                   Reset config/cache without confirmation
@@ -97,15 +99,17 @@ Examples:
 Examples:
   rwd config                        Interactive settings menu
   rwd config output-path ~/vault    Set Obsidian vault path
-  rwd config provider openai        Switch LLM provider
-  rwd config api-key sk-...         Set API key for current provider (openai/anthropic)
+  rwd config provider openai        Switch LLM provider (anthropic/openai/google)
+  rwd config api-key sk-...         Set API key for current provider (openai/anthropic/google)
   rwd config openai-api-key sk-...  Set OpenAI API key
   rwd config anthropic-api-key ...  Set Anthropic API key
+  rwd config google-api-key AIza... Set Google AI Studio API key
+  rwd config google-model gemini-2.5-flash  Set Google model (required for google)
   rwd config claude-include-automated true  Include automated Claude sessions by default
   rwd config redactor off           Disable sensitive data masking
   rwd config lang ko                Set output language (en/ko)")]
     Config {
-        /// Config key (output-path, provider, api-key, openai-api-key, anthropic-api-key, anthropic-workspace-id, claude-include-automated, redactor, lang)
+        /// Config key (output-path, provider, api-key, openai-api-key, anthropic-api-key, anthropic-workspace-id, google-api-key, google-model, claude-include-automated, redactor, lang)
         key: Option<String>,
         /// Value to set
         value: Option<String>,

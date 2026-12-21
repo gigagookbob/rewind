@@ -24,15 +24,15 @@ pub(crate) fn run_init() -> Result<(), ConfigError> {
         provider
     };
 
-    if !["anthropic", "openai"].contains(&provider) {
+    if !["anthropic", "openai", "google"].contains(&provider) {
         return Err(crate::messages::init::unsupported_provider(provider).into());
     }
 
     // API key input (masked).
-    let key_prompt = if provider == "openai" {
-        crate::messages::init::ENTER_API_KEY_OPENAI
-    } else {
-        crate::messages::init::ENTER_API_KEY_ANTHROPIC
+    let key_prompt = match provider {
+        "openai" => crate::messages::init::ENTER_API_KEY_OPENAI,
+        "google" => crate::messages::init::ENTER_API_KEY_GOOGLE,
+        _ => crate::messages::init::ENTER_API_KEY_ANTHROPIC,
     };
     let entered_api_key = rpassword::prompt_password(key_prompt)
         .map_err(|e| crate::messages::init::api_key_input_failed(&e))?
@@ -46,6 +46,12 @@ pub(crate) fn run_init() -> Result<(), ConfigError> {
     // Show masked key (first 8 chars + ***)
     let masked = mask_api_key(&entered_api_key);
     eprintln!("{}", crate::messages::init::api_key_set(&masked));
+
+    let google_model = if provider == "google" {
+        Some(prompt_google_model_init()?)
+    } else {
+        None
+    };
 
     // Output path — suggest detected vault path as default
     let default_path = detect_obsidian_vault().unwrap_or_else(default_output_path);
@@ -84,11 +90,17 @@ pub(crate) fn run_init() -> Result<(), ConfigError> {
                 String::new()
             },
             anthropic_api_key: if provider == "anthropic" {
-                entered_api_key
+                entered_api_key.clone()
             } else {
                 String::new()
             },
             anthropic_workspace_id: None,
+            google_api_key: if provider == "google" {
+                entered_api_key
+            } else {
+                String::new()
+            },
+            google_model,
             legacy_api_key: String::new(),
         },
         output: OutputConfig {
@@ -105,6 +117,28 @@ pub(crate) fn run_init() -> Result<(), ConfigError> {
         crate::messages::init::config_saved(&config_file.display())
     );
     Ok(())
+}
+
+fn prompt_google_model_init() -> Result<String, ConfigError> {
+    eprintln!("{}", crate::messages::init::SELECT_GOOGLE_MODEL_HEADER);
+    for (idx, model) in crate::analyzer::google::AVAILABLE_MODELS.iter().enumerate() {
+        eprintln!("  {}. {model}", idx + 1);
+    }
+    eprint!("{}", crate::messages::init::SELECT_GOOGLE_MODEL_PROMPT);
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    parse_google_model_choice(&input)
+}
+
+pub(crate) fn parse_google_model_choice(input: &str) -> Result<String, ConfigError> {
+    let trimmed = input.trim();
+    if let Ok(index) = trimmed.parse::<usize>()
+        && index >= 1
+        && let Some(model) = crate::analyzer::google::AVAILABLE_MODELS.get(index - 1)
+    {
+        return Ok((*model).to_string());
+    }
+    crate::analyzer::google::parse_model(trimmed)
 }
 
 /// `rwd config <key> <value>` — updates a single config value.
@@ -124,7 +158,7 @@ pub(crate) fn run_config(key: &str, value: &str) -> Result<(), ConfigError> {
             eprintln!("{}", crate::messages::config::output_path_changed(value));
         }
         "provider" => {
-            if !["anthropic", "openai"].contains(&value) {
+            if !["anthropic", "openai", "google"].contains(&value) {
                 return Err(crate::messages::config::unsupported_provider(value).into());
             }
             config.llm.provider = value.to_string();
@@ -178,6 +212,18 @@ pub(crate) fn run_config(key: &str, value: &str) -> Result<(), ConfigError> {
                     .unwrap_or("not set")
             );
         }
+        "google-api-key" => {
+            config.llm.google_api_key = value.to_string();
+            eprintln!(
+                "{}",
+                crate::messages::config::provider_api_key_changed("Google", &mask_api_key(value))
+            );
+        }
+        "google-model" => {
+            let model = crate::analyzer::google::parse_model(value)?;
+            config.llm.google_model = Some(model.clone());
+            eprintln!("{}", crate::messages::config::google_model_changed(&model));
+        }
         "lang" => {
             let lang = match value {
                 "ko" => Lang::Ko,
@@ -212,4 +258,33 @@ pub(crate) fn run_config(key: &str, value: &str) -> Result<(), ConfigError> {
 
     save_config(&config, &config_file)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_google_model_choice;
+
+    #[test]
+    fn test_parse_google_model_choice_accepts_index_and_name() {
+        assert_eq!(
+            parse_google_model_choice("1").unwrap(),
+            crate::analyzer::google::AVAILABLE_MODELS[0]
+        );
+        assert_eq!(
+            parse_google_model_choice("2").unwrap(),
+            crate::analyzer::google::AVAILABLE_MODELS[1]
+        );
+        assert_eq!(
+            parse_google_model_choice("gemini-2.5-flash-lite").unwrap(),
+            "gemini-2.5-flash-lite"
+        );
+    }
+
+    #[test]
+    fn test_parse_google_model_choice_rejects_empty_or_invalid() {
+        assert!(parse_google_model_choice("").is_err());
+        assert!(parse_google_model_choice("0").is_err());
+        assert!(parse_google_model_choice("99").is_err());
+        assert!(parse_google_model_choice("unknown-model").is_err());
+    }
 }

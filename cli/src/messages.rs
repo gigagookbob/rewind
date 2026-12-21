@@ -11,9 +11,12 @@
 
 /// Messages for `rwd init` flow.
 pub mod init {
-    pub const SELECT_PROVIDER: &str = "Select LLM provider (anthropic/openai) [anthropic]: ";
+    pub const SELECT_PROVIDER: &str = "Select LLM provider (anthropic/openai/google) [anthropic]: ";
     pub const ENTER_API_KEY_ANTHROPIC: &str = "Enter Anthropic API key: ";
     pub const ENTER_API_KEY_OPENAI: &str = "Enter OpenAI API key: ";
+    pub const ENTER_API_KEY_GOOGLE: &str = "Enter Google AI Studio API key: ";
+    pub const SELECT_GOOGLE_MODEL_HEADER: &str = "Select Google model (required):";
+    pub const SELECT_GOOGLE_MODEL_PROMPT: &str = "Enter model number or name: ";
     pub const API_KEY_EMPTY: &str = "API key is empty.";
 
     pub fn api_key_input_failed(e: &dyn std::fmt::Display) -> String {
@@ -33,7 +36,7 @@ pub mod init {
     }
 
     pub fn unsupported_provider(name: &str) -> String {
-        format!("Unsupported provider: {name}. Available: anthropic, openai")
+        format!("Unsupported provider: {name}. Available: anthropic, openai, google")
     }
 
     pub fn config_saved(path: &dyn std::fmt::Display) -> String {
@@ -53,7 +56,8 @@ pub mod config {
     pub const NAV_HINT: &str =
         "  \u{2191}\u{2193} Navigate \u{00B7} Enter Select \u{00B7} Esc Exit";
     pub const NO_CHANGE: &str = "  No change";
-    pub const USAGE: &str = "Usage: `rwd config` (interactive) or `rwd config <key> <value>` (keys: output-path, provider, api-key, openai-api-key, anthropic-api-key, anthropic-workspace-id, claude-include-automated, redactor, lang)";
+    pub const USAGE: &str = "Usage: `rwd config` (interactive) or `rwd config <key> <value>` (keys: output-path, provider, api-key, openai-api-key, anthropic-api-key, anthropic-workspace-id, google-api-key, google-model, claude-include-automated, redactor, lang)";
+    pub const GOOGLE_MODEL: &str = "Google model";
 
     pub fn config_saved(path: &dyn std::fmt::Display) -> String {
         format!("Config saved. {path}")
@@ -88,12 +92,32 @@ pub mod config {
     }
 
     pub fn unsupported_provider(name: &str) -> String {
-        format!("Unsupported provider: '{name}'. Available: anthropic, openai")
+        format!("Unsupported provider: '{name}'. Available: anthropic, openai, google")
+    }
+
+    pub fn unsupported_google_model(name: &str) -> String {
+        let available = crate::analyzer::google::AVAILABLE_MODELS.join(", ");
+        if name.is_empty() {
+            format!("Google model is required. Available: {available}")
+        } else {
+            format!("Unsupported Google model: '{name}'. Available: {available}")
+        }
+    }
+
+    pub fn google_model_changed(model: &str) -> String {
+        format!("Google model changed: {model}")
+    }
+
+    pub fn google_model_required() -> String {
+        let available = crate::analyzer::google::AVAILABLE_MODELS.join(", ");
+        format!(
+            "  Google model is not set — select one with `rwd config google-model <model>` (available: {available}) or `rwd config`."
+        )
     }
 
     pub fn unknown_key(key: &str) -> String {
         format!(
-            "Unknown config key: '{key}'. Available: output-path, provider, api-key, openai-api-key, anthropic-api-key, anthropic-workspace-id, claude-include-automated, redactor, lang"
+            "Unknown config key: '{key}'. Available: output-path, provider, api-key, openai-api-key, anthropic-api-key, anthropic-workspace-id, google-api-key, google-model, claude-include-automated, redactor, lang"
         )
     }
 
@@ -125,7 +149,7 @@ pub mod config {
 
     pub fn api_key_unused_for_provider(provider: &str) -> String {
         format!(
-            "Current provider `{provider}` does not use API key auth. Use `rwd config provider openai|anthropic` first, or set `openai-api-key` / `anthropic-api-key` directly."
+            "Current provider `{provider}` does not use API key auth. Use `rwd config provider openai|anthropic|google` first, or set `openai-api-key` / `anthropic-api-key` / `google-api-key` directly."
         )
     }
 
@@ -216,10 +240,17 @@ pub mod error {
         format!("Unsupported platform: {os}-{arch}")
     }
 
-    pub const CODEX_PROVIDER_REMOVED: &str = "The `codex` provider was removed. Run `rwd config provider anthropic` or `rwd config provider openai`, then set its API key.";
+    pub const CODEX_PROVIDER_REMOVED: &str = "The `codex` provider was removed. Run `rwd config provider anthropic`, `rwd config provider openai`, or `rwd config provider google`, then set its API key.";
 
     pub fn unsupported_provider_in_config() -> String {
-        "Unsupported provider in config. Available: anthropic, openai".to_string()
+        "Unsupported provider in config. Available: anthropic, openai, google".to_string()
+    }
+
+    pub fn google_model_not_configured() -> String {
+        let available = crate::analyzer::google::AVAILABLE_MODELS.join(", ");
+        format!(
+            "Google model is not configured. Run `rwd config google-model <model>` or `rwd config` to select one (available: {available})."
+        )
     }
 
     pub fn api_request_failed(status: &dyn std::fmt::Display, body: &str) -> String {
@@ -232,8 +263,14 @@ pub mod error {
         format!("OpenAI API request failed ({status}): {safe_body}")
     }
 
+    pub fn google_api_request_failed(status: &dyn std::fmt::Display, body: &str) -> String {
+        let safe_body = sanitize_api_error_body(body);
+        format!("Google API request failed ({status}): {safe_body}")
+    }
+
     pub const API_NO_TEXT_BLOCK: &str = "No text block in API response";
     pub const OPENAI_EMPTY_CHOICES: &str = "OpenAI response has empty choices";
+    pub const GOOGLE_EMPTY_CANDIDATES: &str = "Google response has empty candidates";
 
     /// Substring used by `analyzer/executor.rs` to detect JSON parse errors for retry logic.
     /// Must be a prefix of the message produced by `json_parse_failed()`.

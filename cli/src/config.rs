@@ -65,6 +65,11 @@ pub struct LlmConfig {
     /// Required for organization-scoped Anthropic keys; omitted for workspace keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_workspace_id: Option<String>,
+    #[serde(default)]
+    pub google_api_key: String,
+    /// Explicitly chosen Google AI Studio model; required when `provider == "google"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_model: Option<String>,
     /// Legacy single API key field (`api_key`) kept only for migration.
     #[serde(default, rename = "api_key", skip_serializing)]
     pub legacy_api_key: String,
@@ -80,6 +85,7 @@ impl LlmConfig {
         match provider {
             "openai" => &self.openai_api_key,
             "anthropic" => &self.anthropic_api_key,
+            "google" => &self.google_api_key,
             _ => "",
         }
     }
@@ -89,6 +95,7 @@ impl LlmConfig {
         match provider {
             "openai" => self.openai_api_key = api_key,
             "anthropic" => self.anthropic_api_key = api_key,
+            "google" => self.google_api_key = api_key,
             _ => {}
         }
     }
@@ -114,6 +121,11 @@ impl LlmConfig {
                 self.openai_api_key = legacy.to_string();
                 changed = true;
             }
+        } else if legacy.starts_with("AIza") {
+            if self.google_api_key.is_empty() {
+                self.google_api_key = legacy.to_string();
+                changed = true;
+            }
         } else {
             match self.provider.as_str() {
                 "openai" => {
@@ -125,6 +137,12 @@ impl LlmConfig {
                 "anthropic" => {
                     if self.anthropic_api_key.is_empty() {
                         self.anthropic_api_key = legacy.to_string();
+                        changed = true;
+                    }
+                }
+                "google" => {
+                    if self.google_api_key.is_empty() {
+                        self.google_api_key = legacy.to_string();
                         changed = true;
                     }
                 }
@@ -388,6 +406,8 @@ mod tests {
                 openai_api_key: String::new(),
                 anthropic_api_key: "sk-test-key".to_string(),
                 anthropic_workspace_id: None,
+                google_api_key: String::new(),
+                google_model: None,
                 legacy_api_key: String::new(),
             },
             output: OutputConfig {
@@ -651,6 +671,8 @@ include_print_mode = true
                 openai_api_key: String::new(),
                 anthropic_api_key: "sk-test".to_string(),
                 anthropic_workspace_id: None,
+                google_api_key: String::new(),
+                google_model: None,
                 legacy_api_key: String::new(),
             },
             output: OutputConfig {

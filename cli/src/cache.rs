@@ -35,6 +35,7 @@ impl AnalysisSettings {
         let model = match config.llm.provider.as_str() {
             "anthropic" => crate::analyzer::anthropic::MODEL,
             "openai" => crate::analyzer::openai::MODEL,
+            "google" => config.llm.google_model.as_deref().unwrap_or(""),
             _ => "",
         }
         .to_string();
@@ -379,6 +380,8 @@ mod tests {
                 openai_api_key: String::new(),
                 anthropic_api_key: "sk-ant".into(),
                 anthropic_workspace_id: Some("wrkspc_one".into()),
+                google_api_key: String::new(),
+                google_model: None,
                 legacy_api_key: String::new(),
             },
             output: crate::config::OutputConfig {
