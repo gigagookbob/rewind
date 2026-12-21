@@ -16,6 +16,26 @@ pub(crate) async fn run_today(
     no_cache: bool,
     include_automated_flag: bool,
 ) -> Result<(), parser::ParseError> {
+    run_today_sources(
+        verbose,
+        lang_flag,
+        target_date,
+        no_cache,
+        include_automated_flag,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Runs the daily analysis flow and returns the analyzed sources for callers
+/// such as `rwd slack` without re-reading or re-validating disk cache state.
+pub(super) async fn run_today_sources(
+    verbose: bool,
+    lang_flag: Option<String>,
+    target_date: chrono::NaiveDate,
+    no_cache: bool,
+    include_automated_flag: bool,
+) -> Result<Option<Vec<(String, analyzer::AnalysisResult)>>, parser::ParseError> {
     let mut loaded_config = Some(config::load_required_config()?);
     let lang = resolve_lang(&lang_flag, &mut loaded_config)
         .map_err(|e| -> Box<dyn std::error::Error> { e })?;
@@ -42,7 +62,7 @@ pub(crate) async fn run_today(
 
     if run.session_count() == 0 {
         println!("No log entries found for today ({today}).");
-        return Ok(());
+        return Ok(None);
     }
 
     // === Logo banner ===
@@ -88,7 +108,7 @@ pub(crate) async fn run_today(
                 .collect();
             print_insights(&source_refs, day_summary.as_deref(), verbose);
             save_combined_analysis(&source_refs, today, verbose, day_summary.as_deref())?;
-            return Ok(());
+            return Ok(Some(cached_sources));
         }
 
         if count_matches && !timezone_matches {
@@ -185,9 +205,10 @@ pub(crate) async fn run_today(
         }
 
         println!("\n{GREEN}{}{RESET}", crate::messages::status::REWIND_DONE);
+        return Ok(Some(cache_data.sources));
     }
 
-    Ok(())
+    Ok(None)
 }
 
 /// With fewer sessions the digest only repeats the session summaries below it.
