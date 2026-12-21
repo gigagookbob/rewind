@@ -216,7 +216,6 @@ pub mod error {
         format!("Failed to parse config at {path}. Check TOML syntax or run `rwd doctor`.")
     }
     pub const NO_CACHE: &str = "No cache found. Running today analysis first...";
-    pub const NO_CACHE_AFTER_ANALYSIS: &str = "No cache found even after analysis.";
     pub const NO_SESSIONS: &str = "No sessions to summarize.";
     pub const HOME_DIR_NOT_FOUND: &str = "Home directory not found";
     pub const RELEASE_TAG_NOT_FOUND: &str = "Release tag not found";
@@ -362,6 +361,7 @@ pub mod status {
         "\u{26A0} Cache is stale. (timezone/day boundary changed)";
 
     pub const CACHE_STALE_HINT: &str = "  Run `rwd today` first for up-to-date results.";
+    pub const SLACK_USING_STALE_CACHE_HINT: &str = "  Using cached analysis. Run `rwd today` or `rwd slack --no-cache` for up-to-date results.";
 
     pub fn markdown_saved(path: &dyn std::fmt::Display) -> String {
         format!("Markdown saved: {path}")
