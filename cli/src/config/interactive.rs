@@ -163,6 +163,48 @@ async fn prompt_provider_api_key(
     Ok(())
 }
 
+/// Interactive selector for Google AI Studio models.
+fn prompt_google_model(
+    config: &mut Config,
+    config_file: &std::path::Path,
+    theme: &ColorfulTheme,
+) -> Result<(), ConfigError> {
+    let green = "\x1b[32m";
+    let dim = "\x1b[2m";
+    let reset = "\x1b[0m";
+
+    let models = crate::analyzer::google::AVAILABLE_MODELS;
+    let current = config.llm.google_model.as_deref().unwrap_or("").to_string();
+    let current_idx = models.iter().position(|&m| m == current).unwrap_or(0);
+
+    let Some(chosen) = Select::with_theme(theme)
+        .with_prompt(crate::messages::config::GOOGLE_MODEL)
+        .items(models)
+        .default(current_idx)
+        .interact_opt()?
+    else {
+        return Ok(());
+    };
+
+    let selected = models[chosen];
+    if current == selected {
+        eprintln!("{dim}{}{reset}\n", crate::messages::config::NO_CHANGE);
+    } else {
+        let old_label = if current.is_empty() {
+            "not set"
+        } else {
+            current.as_str()
+        };
+        config.llm.google_model = Some(selected.to_string());
+        save_config(config, config_file)?;
+        eprintln!(
+            "{green}{}{reset}\n",
+            crate::messages::config::changed(old_label, selected)
+        );
+    }
+    Ok(())
+}
+
 /// `rwd config` (no args) — interactive menu for changing settings.
 pub(crate) async fn run_config_interactive() -> Result<(), ConfigError> {
     let config_file = config_path()?;
@@ -196,6 +238,11 @@ pub(crate) async fn run_config_interactive() -> Result<(), ConfigError> {
         } else {
             "inactive"
         };
+        let google_detail = if config.llm.provider == "google" {
+            "active"
+        } else {
+            "inactive"
+        };
         let items = vec![
             format!(
                 "{cyan}provider{reset}      {dim}[{}]{reset}",
@@ -208,6 +255,19 @@ pub(crate) async fn run_config_interactive() -> Result<(), ConfigError> {
             format!(
                 "{cyan}anthropic-api-key{reset} {dim}[{} ({anthropic_detail})]{reset}",
                 mask_api_key(&config.llm.anthropic_api_key)
+            ),
+            format!(
+                "{cyan}google-api-key{reset}    {dim}[{} ({google_detail})]{reset}",
+                mask_api_key(&config.llm.google_api_key)
+            ),
+            format!(
+                "{cyan}google-model{reset}      {dim}[{}]{reset}",
+                config
+                    .llm
+                    .google_model
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or("not set")
             ),
             format!(
                 "{cyan}output-path{reset}   {dim}[{}]{reset}",
@@ -250,7 +310,7 @@ pub(crate) async fn run_config_interactive() -> Result<(), ConfigError> {
             // provider
             0 => {
                 let old = config.llm.provider.clone();
-                let providers = ["anthropic", "openai"];
+                let providers = ["anthropic", "openai", "google"];
                 let current_idx = providers.iter().position(|&p| p == old).unwrap_or(0);
 
                 let Some(chosen) = Select::with_theme(&theme)
@@ -279,6 +339,15 @@ pub(crate) async fn run_config_interactive() -> Result<(), ConfigError> {
                             provider_auth_method(new_provider),
                         )
                     );
+                    if new_provider == "google"
+                        && config
+                            .llm
+                            .google_model
+                            .as_deref()
+                            .is_none_or(|m| m.trim().is_empty())
+                    {
+                        prompt_google_model(&mut config, &config_file, &theme)?;
+                    }
                     print_provider_switch_guidance(&old, new_provider, &config.llm);
                     verify_api_key(
                         &config.llm.provider,
@@ -305,8 +374,17 @@ pub(crate) async fn run_config_interactive() -> Result<(), ConfigError> {
                 )
                 .await?;
             }
-            // output-path
+            // google-api-key
             3 => {
+                prompt_provider_api_key(&mut config, &config_file, &theme, "google", "Google")
+                    .await?;
+            }
+            // google-model
+            4 => {
+                prompt_google_model(&mut config, &config_file, &theme)?;
+            }
+            // output-path
+            5 => {
                 let old = config.output.path.clone();
                 let prompt = format!("  {} ({old}): ", crate::messages::config::OUTPUT_PATH);
                 let Some(new_path) = read_input_with_esc(&prompt, &old)? else {
@@ -325,7 +403,7 @@ pub(crate) async fn run_config_interactive() -> Result<(), ConfigError> {
                 }
             }
             // redactor
-            4 => {
+            6 => {
                 let old_enabled = config.is_redactor_enabled();
                 let options = ["on", "off"];
                 let current_idx = if old_enabled { 0 } else { 1 };
@@ -354,7 +432,7 @@ pub(crate) async fn run_config_interactive() -> Result<(), ConfigError> {
                 }
             }
             // lang
-            5 => {
+            7 => {
                 let langs = ["en", "ko"];
                 let current_idx = config.lang.as_ref().map_or(0, |l| match l {
                     Lang::En => 0,
@@ -387,7 +465,7 @@ pub(crate) async fn run_config_interactive() -> Result<(), ConfigError> {
                 }
             }
             // anthropic-workspace-id
-            6 => {
+            8 => {
                 let old = config.llm.anthropic_workspace_id.as_deref().unwrap_or("");
                 let Some(value) =
                     read_input_with_esc("  Anthropic workspace ID (empty clears): ", "")?
@@ -413,7 +491,7 @@ pub(crate) async fn run_config_interactive() -> Result<(), ConfigError> {
                 }
             }
             // exit
-            7 => {
+            9 => {
                 console::Term::stderr().clear_last_lines(1)?;
                 break;
             }

@@ -7,7 +7,7 @@ pub(super) fn provider_auth_method(_provider: &str) -> &'static str {
 }
 
 pub(super) fn provider_uses_api_key(provider: &str) -> bool {
-    matches!(provider, "anthropic" | "openai")
+    matches!(provider, "anthropic" | "openai" | "google")
 }
 
 fn has_stored_api_key(api_key: &str) -> bool {
@@ -31,6 +31,15 @@ pub(super) fn print_provider_switch_guidance(
             crate::messages::config::provider_requires_api_key(new_provider)
         );
     }
+
+    if new_provider == "google"
+        && llm
+            .google_model
+            .as_deref()
+            .is_none_or(|m| m.trim().is_empty())
+    {
+        eprintln!("{}", crate::messages::config::google_model_required());
+    }
 }
 
 pub(crate) async fn run_auth_status() -> Result<(), ConfigError> {
@@ -44,6 +53,7 @@ pub(crate) async fn run_auth_status() -> Result<(), ConfigError> {
     let provider = config.llm.provider.as_str();
     let openai_has_key = has_stored_api_key(&config.llm.openai_api_key);
     let anthropic_has_key = has_stored_api_key(&config.llm.anthropic_api_key);
+    let google_has_key = has_stored_api_key(&config.llm.google_api_key);
     if provider == "anthropic" {
         println!(
             "Anthropic workspace: {}",
@@ -52,6 +62,17 @@ pub(crate) async fn run_auth_status() -> Result<(), ConfigError> {
                 .anthropic_workspace_id()?
                 .as_deref()
                 .unwrap_or("not set (workspace-scoped key required)")
+        );
+    }
+    if provider == "google" {
+        println!(
+            "Google model: {}",
+            config
+                .llm
+                .google_model
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or("not set (required)")
         );
     }
 
@@ -67,6 +88,11 @@ pub(crate) async fn run_auth_status() -> Result<(), ConfigError> {
         "inactive"
     };
     let anthropic_detail = if provider == "anthropic" {
+        "active"
+    } else {
+        "inactive"
+    };
+    let google_detail = if provider == "google" {
         "active"
     } else {
         "inactive"
@@ -87,21 +113,42 @@ pub(crate) async fn run_auth_status() -> Result<(), ConfigError> {
             anthropic_detail,
         )
     );
+    println!(
+        "{}",
+        crate::messages::auth::provider_api_key(
+            "Google",
+            if google_has_key { "set" } else { "not set" },
+            google_detail,
+        )
+    );
 
     if provider == "codex" {
         println!("{}", crate::messages::error::CODEX_PROVIDER_REMOVED);
     } else {
         let has_active_key = has_stored_api_key(config.llm.api_key_for_provider(provider));
         if !has_active_key {
-            let hint = if provider == "openai" {
-                "set with `rwd config api-key <key>` or `rwd config openai-api-key <key>`"
-            } else {
-                "set with `rwd config api-key <key>` or `rwd config anthropic-api-key <key>`"
+            let hint = match provider {
+                "openai" => {
+                    "set with `rwd config api-key <key>` or `rwd config openai-api-key <key>`"
+                }
+                "google" => {
+                    "set with `rwd config api-key <key>` or `rwd config google-api-key <key>`"
+                }
+                _ => "set with `rwd config api-key <key>` or `rwd config anthropic-api-key <key>`",
             };
             println!(
                 "{}",
                 crate::messages::auth::provider_missing_api_key(provider, hint)
             );
+        }
+        if provider == "google"
+            && config
+                .llm
+                .google_model
+                .as_deref()
+                .is_none_or(|m| m.trim().is_empty())
+        {
+            println!("{}", crate::messages::error::google_model_not_configured());
         }
     }
 
@@ -155,6 +202,13 @@ pub(super) async fn verify_api_key(provider: &str, api_key: &str, workspace_id: 
             client
                 .get("https://api.openai.com/v1/models")
                 .header("Authorization", format!("Bearer {api_key}"))
+                .send()
+                .await
+        }
+        "google" => {
+            client
+                .get("https://generativelanguage.googleapis.com/v1beta/models")
+                .header("x-goog-api-key", api_key)
                 .send()
                 .await
         }
@@ -250,8 +304,10 @@ mod tests {
     fn test_provider_auth_method_and_usage_flags() {
         assert_eq!(provider_auth_method("openai"), "API key");
         assert_eq!(provider_auth_method("anthropic"), "API key");
+        assert_eq!(provider_auth_method("google"), "API key");
         assert!(provider_uses_api_key("openai"));
         assert!(provider_uses_api_key("anthropic"));
+        assert!(provider_uses_api_key("google"));
         assert!(!provider_uses_api_key("codex"));
     }
 

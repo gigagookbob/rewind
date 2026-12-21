@@ -1,4 +1,4 @@
-// LLM provider abstraction. Supports Anthropic and OpenAI.
+// LLM provider abstraction. Supports Anthropic, OpenAI, and Google AI Studio.
 // Prompts are loaded from prompts/*.md at compile time via include_str!().
 
 use crate::config::Lang;
@@ -36,12 +36,14 @@ fn get_slack_prompt(lang: &Lang) -> &'static str {
 pub enum ProviderKind {
     Anthropic,
     OpenAi,
+    Google,
 }
 
 pub struct LlmProvider {
     pub(super) kind: ProviderKind,
     redactor_enabled: bool,
     anthropic_workspace_id: Option<String>,
+    pub(super) google_model: Option<String>,
     #[cfg(test)]
     pub(super) recording: Option<super::transport_tests::Recording>,
 }
@@ -50,6 +52,7 @@ pub struct LlmProvider {
 pub(super) enum OutboundRequest {
     Anthropic(reqwest::Request),
     OpenAi(reqwest::Request),
+    Google(reqwest::Request),
 }
 
 impl LlmProvider {
@@ -60,6 +63,7 @@ impl LlmProvider {
             "anthropic_model": super::anthropic::MODEL,
             "anthropic_output_schema": super::anthropic::analysis_output_schema(),
             "openai_model": super::openai::MODEL,
+            "google_model": self.google_model,
             "redactor": self.redactor_enabled,
             "workspace": self.anthropic_workspace_id,
             "lang": lang,
@@ -73,6 +77,7 @@ impl LlmProvider {
             kind,
             redactor_enabled,
             anthropic_workspace_id: None,
+            google_model: None,
             #[cfg(test)]
             recording: None,
         }
@@ -86,6 +91,7 @@ impl LlmProvider {
         match &self.kind {
             ProviderKind::Anthropic => 32_000,
             ProviderKind::OpenAi => 16_384,
+            ProviderKind::Google => 65_536,
         }
     }
 
@@ -94,6 +100,7 @@ impl LlmProvider {
         match &self.kind {
             ProviderKind::Anthropic => 160_000,
             ProviderKind::OpenAi => 100_000,
+            ProviderKind::Google => 160_000,
         }
     }
 
@@ -290,6 +297,20 @@ impl LlmProvider {
                 max_tokens,
                 json_output,
             )?),
+            ProviderKind::Google => {
+                let model = self
+                    .google_model
+                    .as_deref()
+                    .ok_or_else(crate::messages::error::google_model_not_configured)?;
+                OutboundRequest::Google(super::google::build_request(
+                    api_key,
+                    model,
+                    &system,
+                    &text,
+                    max_tokens,
+                    json_output,
+                )?)
+            }
         };
         #[cfg(test)]
         if let Some(recording) = &self.recording {
@@ -298,6 +319,7 @@ impl LlmProvider {
         match request {
             OutboundRequest::Anthropic(request) => super::anthropic::send_request(request).await,
             OutboundRequest::OpenAi(request) => super::openai::send_request(request).await,
+            OutboundRequest::Google(request) => super::google::send_request(request).await,
         }
     }
 
@@ -334,6 +356,7 @@ impl LlmProvider {
         match &self.kind {
             ProviderKind::Anthropic => "Claude",
             ProviderKind::OpenAi => "OpenAI",
+            ProviderKind::Google => "Google Gemini",
         }
     }
 
@@ -352,6 +375,7 @@ impl LlmProvider {
                 .await?
             }
             ProviderKind::OpenAi => super::openai::probe_openai_rate_limits(api_key).await,
+            ProviderKind::Google => super::google::probe_google_rate_limits().await,
         };
         Ok(match result {
             Some(limits) => (limits, true),
@@ -389,6 +413,7 @@ pub(super) fn load_provider_from_path(
             ProviderKind::Anthropic,
             resolve(&config.llm.anthropic_api_key)?,
         ),
+        "google" => (ProviderKind::Google, resolve(&config.llm.google_api_key)?),
         _ => {
             return Err(crate::messages::error::unsupported_provider_in_config().into());
         }
@@ -396,6 +421,15 @@ pub(super) fn load_provider_from_path(
     let mut provider = LlmProvider::new(provider, config.is_redactor_enabled());
     if matches!(provider.kind, ProviderKind::Anthropic) {
         provider.anthropic_workspace_id = config.llm.anthropic_workspace_id()?;
+    }
+    if matches!(provider.kind, ProviderKind::Google) {
+        let model = config
+            .llm
+            .google_model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .ok_or_else(crate::messages::error::google_model_not_configured)?;
+        provider.google_model = Some(super::google::parse_model(model)?);
     }
     Ok((provider, api_key))
 }
@@ -412,5 +446,32 @@ mod tests {
                     <= super::super::prompt::SYSTEM_PROMPT_ESTIMATED_TOKENS
             );
         }
+    }
+
+    #[test]
+    fn test_load_google_provider_requires_explicit_model() {
+        let root = std::env::temp_dir().join(format!("rwd-google-provider-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+
+        std::fs::write(
+            &path,
+            "[llm]\nprovider = 'google'\ngoogle_api_key = 'AIza-test'\n[output]\npath = '/tmp'\n",
+        )
+        .unwrap();
+        let err = load_provider_from_path(&path).err().unwrap().to_string();
+        assert!(err.contains("Google model is not configured"), "{err}");
+
+        std::fs::write(
+            &path,
+            "[llm]\nprovider = 'google'\ngoogle_api_key = 'AIza-test'\ngoogle_model = 'gemini-2.5-flash'\n[output]\npath = '/tmp'\n",
+        )
+        .unwrap();
+        let (provider, key) = load_provider_from_path(&path).unwrap();
+        assert_eq!(provider.display_name(), "Google Gemini");
+        assert_eq!(provider.google_model.as_deref(), Some("gemini-2.5-flash"));
+        assert_eq!(key, "AIza-test");
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

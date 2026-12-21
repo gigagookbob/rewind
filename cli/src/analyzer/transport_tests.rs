@@ -15,6 +15,7 @@ struct Recorded {
     responses: VecDeque<Result<String, String>>,
     anthropic_responses: VecDeque<String>,
     openai_responses: VecDeque<String>,
+    google_responses: VecDeque<String>,
 }
 
 impl Recording {
@@ -23,13 +24,26 @@ impl Recording {
         request: OutboundRequest,
     ) -> Result<(String, ApiUsage), AnalyzerError> {
         let mut state = self.0.lock().unwrap();
-        let is_anthropic = matches!(&request, OutboundRequest::Anthropic(_));
+        let raw_kind = match &request {
+            OutboundRequest::Anthropic(_) => "anthropic",
+            OutboundRequest::OpenAi(_) => "openai",
+            OutboundRequest::Google(_) => "google",
+        };
         state.requests.push(request);
-        if is_anthropic && let Some(raw) = state.anthropic_responses.pop_front() {
+        if raw_kind == "anthropic"
+            && let Some(raw) = state.anthropic_responses.pop_front()
+        {
             return super::anthropic::decode_test_response(&raw);
         }
-        if !is_anthropic && let Some(raw) = state.openai_responses.pop_front() {
+        if raw_kind == "openai"
+            && let Some(raw) = state.openai_responses.pop_front()
+        {
             return super::openai::decode_test_response(&raw);
+        }
+        if raw_kind == "google"
+            && let Some(raw) = state.google_responses.pop_front()
+        {
+            return super::google::decode_test_response(&raw);
         }
         state
             .responses
@@ -46,7 +60,9 @@ impl Recording {
             .requests
             .iter()
             .map(|request| match request {
-                OutboundRequest::Anthropic(r) | OutboundRequest::OpenAi(r) => {
+                OutboundRequest::Anthropic(r)
+                | OutboundRequest::OpenAi(r)
+                | OutboundRequest::Google(r) => {
                     String::from_utf8(r.body().unwrap().as_bytes().unwrap().to_vec()).unwrap()
                 }
             })
@@ -70,12 +86,19 @@ pub(super) fn fake_provider(
     let recording = Recording::default();
     recording.0.lock().unwrap().responses = responses.into();
     let mut provider = LlmProvider::new(kind, enabled);
+    if matches!(provider.kind, ProviderKind::Google) {
+        provider.google_model = Some(super::google::AVAILABLE_MODELS[0].to_string());
+    }
     provider.recording = Some(recording.clone());
     (provider, recording)
 }
 
 fn kinds() -> Vec<ProviderKind> {
-    vec![ProviderKind::Anthropic, ProviderKind::OpenAi]
+    vec![
+        ProviderKind::Anthropic,
+        ProviderKind::OpenAi,
+        ProviderKind::Google,
+    ]
 }
 
 #[tokio::test]
@@ -256,6 +279,7 @@ async fn test_all_provider_payloads_mask_cache_summaries_and_keep_authentication
                 OutboundRequest::OpenAi(r) => {
                     assert_eq!(r.headers()["authorization"], format!("Bearer {secret}"))
                 }
+                OutboundRequest::Google(r) => assert_eq!(r.headers()["x-goog-api-key"], secret),
             }
         }
     }

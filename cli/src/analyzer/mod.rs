@@ -6,6 +6,7 @@ pub mod compaction;
 pub mod context;
 pub mod evidence;
 mod executor;
+pub mod google;
 pub mod insight;
 pub mod openai;
 pub mod planner;
