@@ -160,6 +160,7 @@ rwd/
 │   │   ├── slack.rs     # Slack용 글 생성, 클립보드 복사
 │   │   ├── collection.rs# 등록된 어댑터를 차례로 불러 결과와 실패를 모음
 │   │   ├── display.rs   # 정보 상자, --dry-run 세션 목록 출력
+│   │   ├── insights.rs  # 하루 요약과 -v 세션별 상세 출력
 │   │   └── background.rs# 백그라운드 프로세스, 잠금과 알림
 │   ├── sources/         # 에이전트별 로그 어댑터 (SourceAdapter)
 │   │   ├── mod.rs       # 어댑터 계약, 공통 타입, registered_adapters

@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 Examples:
   rwd today                         Analyze and print results
   rwd today --no-cache              Force fresh analysis (ignore cache)
-  rwd today -v                      Show detailed execution plan
+  rwd today -v                      Show every session with quotes and diagnostics
   rwd today --dry-run               List sessions to analyze without calling the LLM
   rwd today -b                      Run in background, notify when done
   rwd today --date 2026-04-09       Analyze a specific date
@@ -49,13 +49,13 @@ pub enum Commands {
 Examples:
   rwd today                    Analyze and print results
   rwd today --no-cache         Force fresh analysis (ignore cache)
-  rwd today -v                 Show detailed execution plan
+  rwd today -v                 Show every session with quotes and diagnostics
   rwd today -b                 Run in background, notify when done
   rwd today --date 2026-04-09  Analyze a specific date
   rwd today --include-automated  Include automated Claude sessions
   rwd today --dry-run          List sessions to analyze without calling the LLM")]
     Today {
-        /// Show detailed execution plan per session
+        /// Show every session with quotes and diagnostics
         #[arg(long, short)]
         verbose: bool,
         /// Override output language (en/ko)
