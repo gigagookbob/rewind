@@ -1,15 +1,14 @@
 //! Terminal rendering and session statistics used by the information box.
 
 use super::collection::CollectedSource;
-use crate::{analyzer, messages::display, parser::ModelUsage};
+use crate::{messages::display, parser::ModelUsage};
 
 // ANSI color codes — visible on both light and dark terminals.
-const CYAN: &str = "\x1b[36m";
-const BRIGHT_BLUE: &str = "\x1b[94m";
+pub(super) const CYAN: &str = "\x1b[36m";
+pub(super) const BRIGHT_BLUE: &str = "\x1b[94m";
 pub(super) const YELLOW: &str = "\x1b[33m";
 pub(super) const MAGENTA: &str = "\x1b[35m";
-const DIM: &str = "\x1b[2m";
-pub(super) const GREEN: &str = "\x1b[32m";
+pub(super) const DIM: &str = "\x1b[2m";
 pub(super) const RESET: &str = "\x1b[0m";
 
 /// Info box heading colors, assigned by adapter order (Claude Code, Codex, ...).
@@ -261,7 +260,7 @@ pub(super) fn print_dry_run(date: chrono::NaiveDate, sources: &[CollectedSource]
 }
 
 /// Returns the terminal width by querying `stty size` via /dev/tty.
-fn terminal_width() -> usize {
+pub(super) fn terminal_width() -> usize {
     if let Ok(tty) = std::fs::File::open("/dev/tty")
         && let Ok(output) = std::process::Command::new("stty")
             .arg("size")
@@ -280,106 +279,8 @@ fn terminal_width() -> usize {
 }
 
 /// Returns the display width of a string (ASCII = 1, CJK = 2).
-fn unicode_display_width(s: &str) -> usize {
+pub(super) fn unicode_display_width(s: &str) -> usize {
     s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
-}
-
-/// Prints the day summary, then projects across sources. Sessions with only
-/// a summary take one line. Quotations are printed only with `-v`; the saved
-/// note always keeps them in a folded block.
-pub(super) fn print_insights(
-    sources: &[(&str, &analyzer::AnalysisResult)],
-    day_summary: Option<&str>,
-    verbose: bool,
-) {
-    use crate::messages::display as text;
-    use crate::output::{plain, retrospective};
-
-    let term_w = terminal_width();
-    let proofs = |evidence: &[analyzer::insight::Evidence]| {
-        if verbose {
-            print!("{}", crate::output::display_evidence(evidence));
-        }
-    };
-    if let Some(summary) = day_summary.map(str::trim).filter(|s| !s.is_empty()) {
-        println!("\n{CYAN}  {}{RESET}", text::DAY_SUMMARY_LABEL);
-        // The summary is Markdown for the note; headings read better bare here.
-        for line in summary.lines() {
-            match line.strip_prefix("### ") {
-                Some(project) => println!("\n  {BRIGHT_BLUE}{}{RESET}", plain(project)),
-                None if line.trim().is_empty() => {}
-                None => println!("  {}", plain(line)),
-            }
-        }
-    }
-    for (project, sessions) in crate::output::project_groups(sources) {
-        let label = plain(&crate::output::project_label(project.as_ref()));
-        println!("\n{CYAN}  ┌─ Project: {label}{RESET}");
-        let (short, full): (Vec<_>, Vec<_>) = sessions
-            .into_iter()
-            .partition(|(_, session)| crate::output::is_short_session(session));
-        for (source_name, session) in full {
-            println!(
-                "\n{BRIGHT_BLUE}  ▸ {}{RESET}  {DIM}{}{RESET}",
-                plain(retrospective::title(session)),
-                plain(source_name)
-            );
-            if verbose {
-                println!("  Session: {}", plain(&session.session_id));
-            }
-            println!("  {}", session.work_summary);
-
-            if !session.decisions.is_empty() {
-                println!("\n  {YELLOW}{}{RESET}", text::DECISIONS_LABEL);
-                for d in &session.decisions {
-                    println!("  • {}", d.what);
-                    // The model leaves `why` empty when no reason was stated.
-                    if !d.why.trim().is_empty() {
-                        println!("    {DIM}→ {}{RESET}", d.why.trim());
-                    }
-                    proofs(&d.evidence);
-                }
-            }
-
-            if !session.corrections.is_empty() {
-                println!("\n  {YELLOW}{}{RESET}", text::CORRECTIONS_LABEL);
-                for c in &session.corrections {
-                    println!("  {}", c.kind.label());
-                    println!("    AI: {}", c.model_said);
-                    println!("    User: {}", c.user_corrected);
-                    proofs(&c.evidence);
-                }
-            }
-
-            let questions: Vec<_> = retrospective::unresolved_questions(session).collect();
-            if !questions.is_empty() {
-                println!("\n  {YELLOW}{}{RESET}", text::QUESTIONS_LABEL);
-                for q in questions {
-                    println!("  • {} ({})", plain(&q.question), q.status_label());
-                    proofs(&q.evidence);
-                }
-            }
-
-            for til in crate::output::shown_til(session) {
-                println!("\n  TIL: {}\n    {}", til.title, til.detail);
-                proofs(&til.evidence);
-            }
-        }
-        if !short.is_empty() {
-            println!();
-        }
-        for (source_name, session) in short {
-            println!(
-                "  · {} {DIM}({}){RESET}: {}",
-                plain(retrospective::title(session)),
-                plain(source_name),
-                session.work_summary.replace('\n', " ")
-            );
-        }
-    }
-    let bottom_line = "─".repeat(if term_w > 2 { term_w - 2 } else { 20 });
-    println!("\n{CYAN}  └{bottom_line}{RESET}");
-    println!("  {DIM}{}{RESET}", text::ATTRIBUTION_NOTE);
 }
 
 #[cfg(test)]
@@ -434,7 +335,7 @@ mod tests {
             ("USER".into(), "[REFERENCE fake] today".into()),
         ];
         collected.task.evidence_sources = (1..=2)
-            .map(|index| analyzer::evidence::SourceMessage {
+            .map(|index| crate::analyzer::evidence::SourceMessage {
                 message_index: index,
                 timestamp: None,
                 is_reference: true,

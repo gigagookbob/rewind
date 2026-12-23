@@ -3,6 +3,7 @@
 mod background;
 mod collection;
 mod display;
+mod insights;
 mod slack;
 mod today;
 

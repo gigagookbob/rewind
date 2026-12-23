@@ -331,7 +331,6 @@ pub mod error {
 pub mod status {
     pub const CACHE_USED: &str = "Using cached analysis. (no entry changes)";
     pub const CACHE_BYPASSED: &str = "Ignoring cache. (--no-cache)";
-    pub const REWIND_DONE: &str = "Today's daily rewind is ready!";
     pub const DAY_SUMMARY_GENERATING: &str = "Writing the day summary...";
     pub const SLACK_GENERATING: &str = "Generating Slack message...";
     pub const COPIED_TO_CLIPBOARD: &str = "Copied to clipboard.";
@@ -362,10 +361,6 @@ pub mod status {
 
     pub const CACHE_STALE_HINT: &str = "  Run `rwd today` first for up-to-date results.";
     pub const SLACK_USING_STALE_CACHE_HINT: &str = "  Using cached analysis. Run `rwd today` or `rwd slack --no-cache` for up-to-date results.";
-
-    pub fn markdown_saved(path: &dyn std::fmt::Display) -> String {
-        format!("Markdown saved: {path}")
-    }
 
     pub fn countdown_waiting(remaining: u64) -> String {
         format!("Waiting for next request... ({remaining}s)")
@@ -434,11 +429,62 @@ pub mod status {
     }
 }
 
-/// Labels for `rwd today --verbose` output sections.
+/// Labels for `rwd today` terminal output.
 pub mod display {
+    use crate::config::Lang;
+
+    /// Picks one side of an "English / 한국어" label. Pass fixed labels only:
+    /// text from a log or the LLM may contain " / " itself.
+    pub fn for_lang<'a>(label: &'a str, lang: &Lang) -> &'a str {
+        match (label.split_once(" / "), lang) {
+            (Some((en, _)), Lang::En) => en,
+            (Some((_, ko)), Lang::Ko) => ko,
+            (None, _) => label,
+        }
+    }
+
+    /// "3 decisions" or "결정 3개"; `None` for zero, which is not worth a mention.
+    fn counted(
+        count: usize,
+        singular: &str,
+        plural: &str,
+        ko: &str,
+        lang: &Lang,
+    ) -> Option<String> {
+        match (count, lang) {
+            (0, _) => None,
+            (_, Lang::Ko) => Some(format!("{ko} {count}개")),
+            (1, Lang::En) => Some(format!("1 {singular}")),
+            (_, Lang::En) => Some(format!("{count} {plural}")),
+        }
+    }
+
+    pub fn day_counts(
+        sessions: usize,
+        decisions: usize,
+        corrections: usize,
+        til: usize,
+        lang: &Lang,
+    ) -> String {
+        [
+            counted(sessions, "session", "sessions", "세션", lang),
+            counted(decisions, "decision", "decisions", "결정", lang),
+            counted(corrections, "correction", "corrections", "정정", lang),
+            counted(til, "TIL", "TIL", "TIL", lang),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+
+    pub fn full_note(path: &dyn std::fmt::Display, lang: &Lang) -> String {
+        format!("{}: {path}", for_lang("Full note / 전체 기록", lang))
+    }
+
     pub const ATTRIBUTION_NOTE: &str = "AI interpretation; only quote attribution checked / AI 해석이며 인용의 원문 일치와 위치만 검사했습니다.";
-    pub const DECISIONS_LABEL: &str = "Key Decisions";
-    pub const CORRECTIONS_LABEL: &str = "Corrections & Preference Changes";
+    pub const DECISIONS_LABEL: &str = "Key Decisions / 주요 결정";
+    pub const CORRECTIONS_LABEL: &str = "Corrections & Preference Changes / 정정과 선호 변경";
     pub const QUESTIONS_LABEL: &str = "Unresolved Questions / 풀리지 않은 질문";
     pub const DAY_SUMMARY_LABEL: &str = "Today / 오늘 한 일";
 

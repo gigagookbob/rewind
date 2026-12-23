@@ -2,9 +2,10 @@
 
 use super::collection::{CollectionRun, collect_sources};
 use super::display::{
-    GREEN, MAGENTA, RESET, YELLOW, format_roots_for_display, print_dry_run, print_info_box,
-    print_insights, print_logo_banner,
+    MAGENTA, RESET, YELLOW, format_roots_for_display, print_dry_run, print_info_box,
+    print_logo_banner,
 };
+use super::insights::{print_footer, print_insights};
 use super::resolve_lang;
 use crate::{analyzer, cache, config, output, parser, redactor, sources};
 
@@ -106,8 +107,10 @@ pub(super) async fn run_today_sources(
                 .iter()
                 .map(|(name, result)| (name.as_str(), result))
                 .collect();
-            print_insights(&source_refs, day_summary.as_deref(), verbose);
-            save_combined_analysis(&source_refs, today, verbose, day_summary.as_deref())?;
+            print_insights(&source_refs, day_summary.as_deref(), &lang, verbose);
+            let note =
+                save_combined_analysis(&source_refs, today, verbose, day_summary.as_deref())?;
+            print_footer(&source_refs, &note, &lang);
             return Ok(Some(cached_sources));
         }
 
@@ -174,8 +177,9 @@ pub(super) async fn run_today_sources(
             .iter()
             .map(|(name, result)| (name.as_str(), result))
             .collect();
-        print_insights(&source_refs, day_summary.as_deref(), verbose);
-        save_combined_analysis(&source_refs, today, verbose, day_summary.as_deref())?;
+        print_insights(&source_refs, day_summary.as_deref(), &lang, verbose);
+        let note = save_combined_analysis(&source_refs, today, verbose, day_summary.as_deref())?;
+        print_footer(&source_refs, &note, &lang);
 
         // Save analysis results to cache.
         let cache_data = cache::TodayCache {
@@ -203,8 +207,6 @@ pub(super) async fn run_today_sources(
                 );
             }
         }
-
-        println!("\n{GREEN}{}{RESET}", crate::messages::status::REWIND_DONE);
         return Ok(Some(cache_data.sources));
     }
 
@@ -363,12 +365,13 @@ fn print_collection_notes(run: &CollectionRun, verbose: bool) {
 }
 
 /// Combines analysis results from multiple sources and saves as Markdown.
+/// Returns the path of the saved note.
 fn save_combined_analysis(
     sources: &[(&str, &analyzer::AnalysisResult)],
     date: chrono::NaiveDate,
     verbose: bool,
     day_summary: Option<&str>,
-) -> Result<(), output::OutputError> {
+) -> Result<std::path::PathBuf, output::OutputError> {
     let vault_path = output::load_vault_path()
         .map_err(|e| crate::messages::error::vault_path_load_failed(&e))?;
 
@@ -376,10 +379,6 @@ fn save_combined_analysis(
 
     let saved = output::save_to_vault(&vault_path, date, &markdown)
         .map_err(|e| crate::messages::error::file_save_failed(&e))?;
-    println!(
-        "\n{}",
-        crate::messages::status::markdown_saved(&saved.display())
-    );
     if verbose && let Ok(meta) = std::fs::metadata(&saved) {
         eprintln!(
             "{}",
@@ -389,7 +388,7 @@ fn save_combined_analysis(
             )
         );
     }
-    Ok(())
+    Ok(saved)
 }
 
 #[cfg(test)]
